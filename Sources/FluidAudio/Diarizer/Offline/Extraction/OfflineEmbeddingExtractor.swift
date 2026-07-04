@@ -421,6 +421,10 @@ struct OfflineEmbeddingExtractor {
             )
 
             for speakerIndex in 0..<speakerCount {
+                // friend #727: check cancellation before each embedding-model run so
+                // a cancel lands between individual CoreML predictionFromFeatures
+                // calls, not after the current speaker's inference completes.
+                try Task.checkCancellation()
                 evaluatedMaskCount += 1
                 let maskStart = clock.now
 
@@ -556,6 +560,10 @@ struct OfflineEmbeddingExtractor {
             }
 
             for index in 0..<batchInfos.count {
+                // friend #727: honor cancellation between chunks in the batch so
+                // Quit returns promptly instead of grinding through the whole
+                // batch of CoreML embedding predictions before noticing the cancel.
+                try Task.checkCancellation()
                 try await processChunk(info: batchInfos[index], fbankFeatures: fbankOutputs[index])
             }
 
