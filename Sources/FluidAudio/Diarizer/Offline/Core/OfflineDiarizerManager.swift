@@ -4,11 +4,36 @@ import Foundation
 import OSLog
 
 @available(macOS 14.0, iOS 17.0, *)
+struct OfflineDiarizerWorkerHooks: Sendable {
+    let beforeSegmentation: @Sendable () async throws -> Void
+    let beforeEmbedding: @Sendable () async throws -> Void
+
+    static let none = OfflineDiarizerWorkerHooks(
+        beforeSegmentation: {},
+        beforeEmbedding: {}
+    )
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+struct OfflineDiarizerPrewarmHooks: Sendable {
+    let beforeSegmentation: @Sendable () async throws -> Void
+    let beforeEmbedding: @Sendable () async throws -> Void
+
+    static let none = OfflineDiarizerPrewarmHooks(
+        beforeSegmentation: {},
+        beforeEmbedding: {}
+    )
+}
+
+@available(macOS 14.0, iOS 17.0, *)
 public final class OfflineDiarizerManager {
     private let logger = AppLogger(category: "OfflineDiarizer")
     private let config: OfflineDiarizerConfig
     private let modelLoader: (URL, MLModelConfiguration?) async throws -> OfflineDiarizerModels
     private let now: () -> Date
+    private let modelsDirectory: URL
+    private let workerHooks: OfflineDiarizerWorkerHooks
+    private let prewarmHooks: OfflineDiarizerPrewarmHooks
 
     // CoreML models are not Sendable but are used read-only after initialization.
     // We manage the safety ourselves by only writing during initialization.
@@ -20,16 +45,25 @@ public final class OfflineDiarizerManager {
             try await OfflineDiarizerModels.load(from: directory, configuration: configuration)
         }
         self.now = { Date() }
+        self.modelsDirectory = OfflineDiarizerModels.defaultModelsDirectory().standardizedFileURL
+        self.workerHooks = .none
+        self.prewarmHooks = .none
     }
 
     internal init(
         config: OfflineDiarizerConfig = .default,
         modelLoader: @escaping (URL, MLModelConfiguration?) async throws -> OfflineDiarizerModels,
-        now: @escaping () -> Date
+        now: @escaping () -> Date,
+        modelsDirectory: URL = OfflineDiarizerModels.defaultModelsDirectory(),
+        workerHooks: OfflineDiarizerWorkerHooks = .none,
+        prewarmHooks: OfflineDiarizerPrewarmHooks = .none
     ) {
         self.config = config
         self.modelLoader = modelLoader
         self.now = now
+        self.modelsDirectory = modelsDirectory.standardizedFileURL
+        self.workerHooks = workerHooks
+        self.prewarmHooks = prewarmHooks
     }
 
     public func initialize(models: OfflineDiarizerModels) {
@@ -47,6 +81,8 @@ public final class OfflineDiarizerManager {
         configuration: MLModelConfiguration? = nil,
         forceRedownload: Bool = false
     ) async throws {
+        try Task.checkCancellation()
+
         if !forceRedownload, models != nil {
             logger.debug("Offline diarizer models already prepared; skipping load")
             return
@@ -54,7 +90,7 @@ public final class OfflineDiarizerManager {
 
         let targetDirectory =
             directory?.standardizedFileURL
-            ?? OfflineDiarizerModels.defaultModelsDirectory().standardizedFileURL
+            ?? modelsDirectory
 
         if forceRedownload {
             do {
@@ -67,10 +103,16 @@ public final class OfflineDiarizerManager {
 
         do {
             let loadedModels = try await modelLoader(targetDirectory, configuration)
+            try Task.checkCancellation()
             initialize(models: loadedModels)
-            await prewarmModelsIfNeeded(loadedModels)
+            try await prewarmModelsIfNeeded(loadedModels)
+            try Task.checkCancellation()
             logger.info("Offline diarizer models loaded from \(targetDirectory.path)")
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
+
             logger.error(
                 "Initial offline diarizer model load failed: \(error.localizedDescription)")
             logger.info("Attempting fallback download and compilation")
@@ -83,14 +125,21 @@ public final class OfflineDiarizerManager {
             }
 
             do {
+                try Task.checkCancellation()
                 let reloadedModels = try await modelLoader(targetDirectory, configuration)
+                try Task.checkCancellation()
                 initialize(models: reloadedModels)
-                await prewarmModelsIfNeeded(reloadedModels)
+                try await prewarmModelsIfNeeded(reloadedModels)
+                try Task.checkCancellation()
 
                 let durationText = String(format: "%.2f", reloadedModels.compilationDuration)
                 logger.info(
                     "Fallback download + compile completed in \(durationText)s at \(targetDirectory.path)")
             } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw CancellationError()
+                }
+
                 logger.error(
                     "Fallback offline diarizer model load failed: \(error.localizedDescription)")
                 throw error
@@ -110,6 +159,8 @@ public final class OfflineDiarizerManager {
     /// - Parameter url: Path to the audio file
     /// - Returns: Diarization result with speaker segments
     public func process(_ url: URL) async throws -> DiarizationResult {
+        try Task.checkCancellation()
+
         let factory = AudioSourceFactory()
         let (source, loadDuration) = try factory.makeDiskBackedSource(
             from: url,
@@ -127,10 +178,13 @@ public final class OfflineDiarizerManager {
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval
     ) async throws -> DiarizationResult {
+        try Task.checkCancellation()
+        try validateTiming(audioLoadingSeconds, name: "audioLoadingSeconds")
         try config.validate()
         if models == nil {
             try await prepareModels()
         }
+        try Task.checkCancellation()
 
         let totalStart = now()
         let extraction = try await runExtractEmbeddings(audioSource: audioSource)
@@ -161,40 +215,66 @@ public final class OfflineDiarizerManager {
         )
     }
 
-    /// Run segmentation and embedding extraction, returning the intermediate values needed
-    /// to drive clustering. Exposed so callers can run logic between embedding extraction and
-    /// clustering (e.g. eigengap-based speaker count estimation) before invoking
-    /// ``clusterFromEmbeddings(segmentation:embeddings:numSpeakers:)``.
+    /// Run segmentation and embedding extraction, returning a read-only staged result.
+    /// Callers can inspect this result between extraction and clustering (for example, to
+    /// estimate a speaker count) before invoking ``clusterFromEmbeddings(extraction:numSpeakers:)``.
     public func extractEmbeddings(
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval = 0
-    ) async throws -> (SegmentationOutput, [TimedEmbedding]) {
+    ) async throws -> OfflineDiarizerEmbeddingResult {
+        try Task.checkCancellation()
+        try validateTiming(audioLoadingSeconds, name: "audioLoadingSeconds")
         let extraction = try await runExtractEmbeddings(audioSource: audioSource)
-        return (extraction.segmentation, extraction.embeddings)
+        return OfflineDiarizerEmbeddingResult(
+            segmentation: extraction.segmentation,
+            embeddings: extraction.embeddings,
+            timings: PipelineTimings(
+                modelCompilationSeconds: extraction.modelCompilationSeconds,
+                audioLoadingSeconds: audioLoadingSeconds,
+                segmentationSeconds: extraction.segmentationSeconds,
+                embeddingExtractionSeconds: extraction.embeddingExtractionSeconds
+            )
+        )
     }
 
-    /// Cluster previously-extracted embeddings into speaker segments. When `numSpeakers`
+    /// Cluster a read-only extraction result into speaker segments. When `numSpeakers`
     /// is non-nil it overrides any speaker-count constraint set on the manager's config
     /// for this call only (the underlying config is not mutated).
     public func clusterFromEmbeddings(
-        segmentation: SegmentationOutput,
-        embeddings: [TimedEmbedding],
+        extraction: OfflineDiarizerEmbeddingResult,
         numSpeakers: Int? = nil
     ) async throws -> DiarizationResult {
-        let totalStart = Date()
+        try Task.checkCancellation()
+        try config.validate()
+        try validateExtractionResult(extraction)
+        try validateSpeakerCountOverride(numSpeakers, embeddingCount: extraction.embeddings.count)
+
+        let requiresPreparation = models == nil
+        if requiresPreparation {
+            try await prepareModels()
+        }
+        try Task.checkCancellation()
+
+        let additionalModelCompilation =
+            requiresPreparation
+            ? models?.compilationDuration ?? 0
+            : 0
+        let totalStart = now()
         let clustering = try await runClusterFromEmbeddings(
-            segmentation: segmentation,
-            embeddings: embeddings,
+            segmentation: extraction.segmentation,
+            embeddings: extraction.embeddings,
             numSpeakers: numSpeakers
         )
-        let totalProcessing = Date().timeIntervalSince(totalStart)
+        let totalProcessing = now().timeIntervalSince(totalStart)
+        let priorTimings = extraction.timings
         let timings = PipelineTimings(
-            modelCompilationSeconds: 0,
-            audioLoadingSeconds: 0,
-            segmentationSeconds: 0,
-            embeddingExtractionSeconds: 0,
-            speakerClusteringSeconds: clustering.speakerClusteringSeconds,
-            postProcessingSeconds: max(0, totalProcessing - clustering.speakerClusteringSeconds)
+            modelCompilationSeconds: priorTimings.modelCompilationSeconds + additionalModelCompilation,
+            audioLoadingSeconds: priorTimings.audioLoadingSeconds,
+            segmentationSeconds: priorTimings.segmentationSeconds,
+            embeddingExtractionSeconds: priorTimings.embeddingExtractionSeconds,
+            speakerClusteringSeconds: priorTimings.speakerClusteringSeconds + clustering.speakerClusteringSeconds,
+            postProcessingSeconds: priorTimings.postProcessingSeconds
+                + max(0, totalProcessing - clustering.speakerClusteringSeconds)
         )
         return DiarizationResult(
             segments: clustering.segments,
@@ -223,16 +303,16 @@ public final class OfflineDiarizerManager {
     private func runExtractEmbeddings(
         audioSource: AudioSampleSource
     ) async throws -> EmbeddingExtractionResult {
+        try Task.checkCancellation()
         try config.validate()
         if models == nil {
             try await prepareModels()
         }
+        try Task.checkCancellation()
 
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
-
-        try Task.checkCancellation()
 
         let streamPair = AsyncThrowingStream<SegmentationChunk, Error>.makeStream()
         let chunkStream = streamPair.stream
@@ -241,9 +321,11 @@ public final class OfflineDiarizerManager {
         // Capture models for concurrent tasks
         let capturedModels = models
         let capturedConfig = config
+        let capturedWorkerHooks = workerHooks
 
         let segmentationTask = Task(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> (SegmentationOutput, TimeInterval) in
+            [capturedModels, capturedConfig, capturedWorkerHooks] () throws -> (SegmentationOutput, TimeInterval) in
+            try await capturedWorkerHooks.beforeSegmentation()
             let processor = OfflineSegmentationProcessor()
             let start = Date()
             do {
@@ -271,7 +353,8 @@ public final class OfflineDiarizerManager {
         }
 
         let embeddingTask = Task(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> ([TimedEmbedding], TimeInterval) in
+            [capturedModels, capturedConfig, capturedWorkerHooks] () throws -> ([TimedEmbedding], TimeInterval) in
+            try await capturedWorkerHooks.beforeEmbedding()
             let extractor = OfflineEmbeddingExtractor(
                 fbankModel: capturedModels.fbankModel,
                 embeddingModel: capturedModels.embeddingModel,
@@ -286,24 +369,14 @@ public final class OfflineDiarizerManager {
             return (embeddings, Date().timeIntervalSince(start))
         }
 
-        let segmentationResult: (SegmentationOutput, TimeInterval)
-        let embeddingResult: ([TimedEmbedding], TimeInterval)
-        do {
-            (segmentationResult, embeddingResult) = try await withTaskCancellationHandler {
-                async let awaitedSegmentation = segmentationTask.value
-                async let awaitedEmbeddings = embeddingTask.value
-                return try await (awaitedSegmentation, awaitedEmbeddings)
-            } onCancel: {
-                segmentationTask.cancel()
-                embeddingTask.cancel()
-                chunkContinuation.finish(throwing: CancellationError())
-            }
-        } catch {
-            segmentationTask.cancel()
-            embeddingTask.cancel()
-            chunkContinuation.finish(throwing: error)
-            throw error
-        }
+        let (segmentationResult, embeddingResult) =
+            try await OfflineDiarizerWorkerCoordinator.awaitResults(
+                segmentationTask: segmentationTask,
+                embeddingTask: embeddingTask,
+                terminateStream: { error in
+                    chunkContinuation.finish(throwing: error)
+                }
+            )
 
         try Task.checkCancellation()
 
@@ -329,10 +402,8 @@ public final class OfflineDiarizerManager {
     ) async throws -> ClusterFromEmbeddingsResult {
         try Task.checkCancellation()
         try config.validate()
-        if models == nil {
-            try await prepareModels()
-        }
-        try Task.checkCancellation()
+        try validateStagedInputs(segmentation: segmentation, embeddings: timedEmbeddings)
+        try validateSpeakerCountOverride(numSpeakers, embeddingCount: timedEmbeddings.count)
 
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
@@ -468,6 +539,209 @@ public final class OfflineDiarizerManager {
         )
     }
 
+    private func validateExtractionResult(_ extraction: OfflineDiarizerEmbeddingResult) throws {
+        try validateStagedInputs(
+            segmentation: extraction.segmentation,
+            embeddings: extraction.embeddings
+        )
+
+        let timingValues: [(name: String, value: TimeInterval)] = [
+            ("modelCompilationSeconds", extraction.timings.modelCompilationSeconds),
+            ("audioLoadingSeconds", extraction.timings.audioLoadingSeconds),
+            ("segmentationSeconds", extraction.timings.segmentationSeconds),
+            ("embeddingExtractionSeconds", extraction.timings.embeddingExtractionSeconds),
+            ("speakerClusteringSeconds", extraction.timings.speakerClusteringSeconds),
+            ("postProcessingSeconds", extraction.timings.postProcessingSeconds),
+            ("totalInferenceSeconds", extraction.timings.totalInferenceSeconds),
+            ("totalProcessingSeconds", extraction.timings.totalProcessingSeconds),
+        ]
+        for timing in timingValues where !timing.value.isFinite || timing.value < 0 {
+            throw OfflineDiarizationError.processingFailed(
+                "extraction timings.\(timing.name) must be finite and nonnegative"
+            )
+        }
+    }
+
+    private func validateTiming(_ value: TimeInterval, name: String) throws {
+        guard value.isFinite, value >= 0 else {
+            throw OfflineDiarizationError.processingFailed(
+                "\(name) must be finite and nonnegative"
+            )
+        }
+    }
+
+    private func validateSpeakerCountOverride(_ numSpeakers: Int?, embeddingCount: Int) throws {
+        guard let numSpeakers else { return }
+        guard numSpeakers > 0, numSpeakers <= embeddingCount else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "numSpeakers must be within 1...\(embeddingCount), got \(numSpeakers)"
+            )
+        }
+    }
+
+    private func validateStagedInputs(
+        segmentation: SegmentationOutput,
+        embeddings: [TimedEmbedding]
+    ) throws {
+        guard segmentation.numChunks > 0 else {
+            throw OfflineDiarizationError.processingFailed("segmentation numChunks must be positive")
+        }
+        guard segmentation.numFrames > 0 else {
+            throw OfflineDiarizationError.processingFailed("segmentation numFrames must be positive")
+        }
+        guard segmentation.numSpeakers > 0 else {
+            throw OfflineDiarizationError.processingFailed("segmentation numSpeakers must be positive")
+        }
+        guard segmentation.frameDuration.isFinite, segmentation.frameDuration > 0 else {
+            throw OfflineDiarizationError.processingFailed(
+                "segmentation frameDuration must be finite and positive"
+            )
+        }
+        guard segmentation.logProbs.count == segmentation.numChunks else {
+            throw OfflineDiarizationError.processingFailed(
+                "segmentation logProbs count must equal numChunks"
+            )
+        }
+        guard segmentation.speakerWeights.count == segmentation.numChunks else {
+            throw OfflineDiarizationError.processingFailed(
+                "segmentation speakerWeights count must equal numChunks"
+            )
+        }
+        guard segmentation.chunkOffsets.count == segmentation.numChunks else {
+            throw OfflineDiarizationError.processingFailed(
+                "segmentation chunkOffsets count must equal numChunks"
+            )
+        }
+
+        var previousOffset = -Double.infinity
+        for offset in segmentation.chunkOffsets {
+            guard offset.isFinite, offset >= 0, offset >= previousOffset else {
+                throw OfflineDiarizationError.processingFailed(
+                    "segmentation chunkOffsets must be finite, nonnegative, and nondecreasing"
+                )
+            }
+            previousOffset = offset
+        }
+
+        let maximumEnd =
+            (segmentation.chunkOffsets.last ?? 0)
+            + Double(segmentation.numFrames) * segmentation.frameDuration
+        let reconstructedFrameCount = ceil(maximumEnd / segmentation.frameDuration)
+        guard reconstructedFrameCount.isFinite,
+            reconstructedFrameCount >= 0,
+            reconstructedFrameCount < Double(Int.max)
+        else {
+            throw OfflineDiarizationError.processingFailed(
+                "segmentation timing metadata exceeds the supported frame range"
+            )
+        }
+
+        var logProbabilityDimension: Int?
+        for chunkIndex in 0..<segmentation.numChunks {
+            let logProbabilityFrames = segmentation.logProbs[chunkIndex]
+            let weightFrames = segmentation.speakerWeights[chunkIndex]
+            guard logProbabilityFrames.count == segmentation.numFrames else {
+                throw OfflineDiarizationError.processingFailed(
+                    "segmentation logProbs chunk \(chunkIndex) must contain numFrames rows"
+                )
+            }
+            guard weightFrames.count == segmentation.numFrames else {
+                throw OfflineDiarizationError.processingFailed(
+                    "segmentation speakerWeights chunk \(chunkIndex) must contain numFrames rows"
+                )
+            }
+
+            for frameIndex in 0..<segmentation.numFrames {
+                let probabilities = logProbabilityFrames[frameIndex]
+                if logProbabilityDimension == nil {
+                    logProbabilityDimension = probabilities.count
+                }
+                guard !probabilities.isEmpty, probabilities.count == logProbabilityDimension else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "segmentation logProbs must be nonempty and rectangular"
+                    )
+                }
+                guard probabilities.allSatisfy(\.isFinite) else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "segmentation logProbs values must be finite"
+                    )
+                }
+
+                let weights = weightFrames[frameIndex]
+                guard weights.count == segmentation.numSpeakers else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "segmentation speakerWeights rows must contain numSpeakers values"
+                    )
+                }
+                guard weights.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "segmentation speakerWeights values must be finite and within 0...1"
+                    )
+                }
+            }
+        }
+
+        for (index, embedding) in embeddings.enumerated() {
+            guard embedding.chunkIndex >= 0, embedding.chunkIndex < segmentation.numChunks else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) chunkIndex is outside segmentation bounds"
+                )
+            }
+            guard embedding.speakerIndex >= 0, embedding.speakerIndex < segmentation.numSpeakers else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) speakerIndex is outside segmentation bounds"
+                )
+            }
+            guard embedding.startFrame >= 0,
+                embedding.startFrame <= embedding.endFrame,
+                embedding.endFrame < segmentation.numFrames
+            else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) frame indices are outside segmentation bounds"
+                )
+            }
+            guard embedding.frameWeights.count == segmentation.numFrames else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) frameWeights must contain numFrames values"
+                )
+            }
+            guard embedding.frameWeights.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) frameWeights values must be finite and within 0...1"
+                )
+            }
+            guard embedding.startTime.isFinite,
+                embedding.endTime.isFinite,
+                embedding.startTime >= 0,
+                embedding.endTime > embedding.startTime
+            else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) times must be finite, nonnegative, and increasing"
+                )
+            }
+            guard embedding.embedding256.count == 256 else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) must contain exactly 256 embedding values"
+                )
+            }
+            guard embedding.embedding256.allSatisfy(\.isFinite) else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) values must be finite"
+                )
+            }
+            guard embedding.rho128.count == 128 else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) must contain exactly 128 rho values"
+                )
+            }
+            guard embedding.rho128.allSatisfy(\.isFinite) else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedding \(index) rho values must be finite"
+                )
+            }
+        }
+    }
+
     private func purgeDiarizerRepo(at baseDirectory: URL) throws {
         let repoDirectory = baseDirectory.appendingPathComponent(
             Repo.diarizer.folderName,
@@ -478,26 +752,40 @@ public final class OfflineDiarizerManager {
         }
     }
 
-    private func prewarmModelsIfNeeded(_ models: OfflineDiarizerModels) async {
+    private func prewarmModelsIfNeeded(_ models: OfflineDiarizerModels) async throws {
+        try Task.checkCancellation()
+
         do {
+            try await prewarmHooks.beforeSegmentation()
             let start = Date()
             try await prewarmSegmentationModel(models.segmentationModel)
             let elapsed = Date().timeIntervalSince(start)
             let elapsedString = String(format: "%.3f", elapsed)
             logger.debug("Segmentation model prewarmed in \(elapsedString)s")
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
             logger.debug("Segmentation prewarm skipped: \(error.localizedDescription)")
         }
 
+        try Task.checkCancellation()
+
         do {
+            try await prewarmHooks.beforeEmbedding()
             let start = Date()
             try await prewarmEmbeddingStack(models: models)
             let elapsed = Date().timeIntervalSince(start)
             let elapsedString = String(format: "%.3f", elapsed)
             logger.debug("Embedding stack prewarmed in \(elapsedString)s")
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
             logger.debug("Embedding prewarm skipped: \(error.localizedDescription)")
         }
+
+        try Task.checkCancellation()
     }
 
     /// Prewarm the segmentation model using Core ML's async prediction API.

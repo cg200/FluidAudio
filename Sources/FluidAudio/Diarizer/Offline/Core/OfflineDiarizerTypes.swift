@@ -632,6 +632,27 @@ public struct TimedEmbedding: Sendable {
     }
 }
 
+/// Read-only output of offline segmentation and embedding extraction.
+///
+/// Pass this value to ``OfflineDiarizerManager/clusterFromEmbeddings(extraction:numSpeakers:)``
+/// after performing any caller-owned analysis of the extracted embeddings.
+@available(macOS 14.0, iOS 17.0, *)
+public struct OfflineDiarizerEmbeddingResult: Sendable {
+    public let segmentation: SegmentationOutput
+    public let embeddings: [TimedEmbedding]
+    public let timings: PipelineTimings
+
+    init(
+        segmentation: SegmentationOutput,
+        embeddings: [TimedEmbedding],
+        timings: PipelineTimings
+    ) {
+        self.segmentation = segmentation
+        self.embeddings = embeddings
+        self.timings = timings
+    }
+}
+
 // MARK: - Convenience Methods
 
 extension OfflineDiarizerConfig {
