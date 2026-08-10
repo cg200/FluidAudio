@@ -217,6 +217,8 @@ public final class OfflineDiarizerManager {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
 
+        try Task.checkCancellation()
+
         let streamPair = AsyncThrowingStream<SegmentationChunk, Error>.makeStream()
         let chunkStream = streamPair.stream
         let chunkContinuation = streamPair.continuation
@@ -272,10 +274,15 @@ public final class OfflineDiarizerManager {
         let segmentationResult: (SegmentationOutput, TimeInterval)
         let embeddingResult: ([TimedEmbedding], TimeInterval)
         do {
-            async let awaitedSegmentation = segmentationTask.value
-            async let awaitedEmbeddings = embeddingTask.value
-            segmentationResult = try await awaitedSegmentation
-            embeddingResult = try await awaitedEmbeddings
+            (segmentationResult, embeddingResult) = try await withTaskCancellationHandler {
+                async let awaitedSegmentation = segmentationTask.value
+                async let awaitedEmbeddings = embeddingTask.value
+                return try await (awaitedSegmentation, awaitedEmbeddings)
+            } onCancel: {
+                segmentationTask.cancel()
+                embeddingTask.cancel()
+                chunkContinuation.finish(throwing: CancellationError())
+            }
         } catch {
             segmentationTask.cancel()
             embeddingTask.cancel()
