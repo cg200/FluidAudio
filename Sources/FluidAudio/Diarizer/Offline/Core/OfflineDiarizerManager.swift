@@ -3,6 +3,19 @@ import Accelerate
 import Foundation
 import OSLog
 
+enum OfflineDiarizerTimingBoundary {
+    static func measure<Result>(
+        prepare: () async throws -> Void,
+        work: () async throws -> Result,
+        now: () -> Date = { Date() }
+    ) async throws -> (Result, TimeInterval) {
+        try await prepare()
+        let start = now()
+        let result = try await work()
+        return (result, now().timeIntervalSince(start))
+    }
+}
+
 @available(macOS 14.0, iOS 17.0, *)
 public final class OfflineDiarizerManager {
     private let logger = AppLogger(category: "OfflineDiarizer")
@@ -117,14 +130,23 @@ public final class OfflineDiarizerManager {
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval
     ) async throws -> DiarizationResult {
-        let totalStart = Date()
-        let extraction = try await runExtractEmbeddings(audioSource: audioSource)
-        let clustering = try await runClusterFromEmbeddings(
-            segmentation: extraction.segmentation,
-            embeddings: extraction.embeddings,
-            numSpeakers: nil
+        let ((extraction, clustering), totalProcessing) = try await OfflineDiarizerTimingBoundary.measure(
+            prepare: { [self] in
+                try config.validate()
+                if models == nil {
+                    try await prepareModels()
+                }
+            },
+            work: { [self] in
+                let extraction = try await runExtractEmbeddings(audioSource: audioSource)
+                let clustering = try await runClusterFromEmbeddings(
+                    segmentation: extraction.segmentation,
+                    embeddings: extraction.embeddings,
+                    numSpeakers: nil
+                )
+                return (extraction, clustering)
+            }
         )
-        let totalProcessing = Date().timeIntervalSince(totalStart)
         let timings = PipelineTimings(
             modelCompilationSeconds: extraction.modelCompilationSeconds,
             audioLoadingSeconds: audioLoadingSeconds,
