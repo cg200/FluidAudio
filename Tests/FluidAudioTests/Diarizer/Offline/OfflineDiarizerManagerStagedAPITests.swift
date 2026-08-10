@@ -4,6 +4,35 @@ import XCTest
 
 @available(macOS 14.0, *)
 final class OfflineDiarizerManagerStagedAPITests: XCTestCase {
+    func testClusterFromEmbeddingsValidatesConfigurationBeforeModels() async throws {
+        let manager = OfflineDiarizerManager(
+            config: OfflineDiarizerConfig(clusteringThreshold: 1.5),
+            modelLoader: { _, _ in
+                throw ModelLoaderError.unexpectedInvocation
+            },
+            now: Date.init
+        )
+
+        let segmentation = SegmentationOutput(
+            logProbs: [],
+            numChunks: 0,
+            numFrames: 0,
+            numSpeakers: 0
+        )
+
+        do {
+            _ = try await manager.clusterFromEmbeddings(
+                segmentation: segmentation,
+                embeddings: []
+            )
+            XCTFail("Expected invalid configuration")
+        } catch OfflineDiarizationError.invalidConfiguration(let message) {
+            XCTAssertTrue(message.contains("clustering.threshold"))
+        } catch {
+            XCTFail("Expected invalidConfiguration, got \(error)")
+        }
+    }
+
     func testProcessExcludesModelPreparationFromPostProcessing() async throws {
         var elapsed = 0.0
         let manager = OfflineDiarizerManager(
@@ -37,5 +66,9 @@ final class OfflineDiarizerManagerStagedAPITests: XCTestCase {
             timings.modelCompilationSeconds,
             "Post-processing must exclude model loading, compilation, and prewarming"
         )
+    }
+
+    private enum ModelLoaderError: Error {
+        case unexpectedInvocation
     }
 }

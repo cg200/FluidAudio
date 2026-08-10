@@ -609,7 +609,7 @@ public struct TimedEmbedding: Sendable {
     public let embedding256: [Float]
     public let rho128: [Double]
 
-    public init(
+    init(
         chunkIndex: Int,
         speakerIndex: Int,
         startFrame: Int,

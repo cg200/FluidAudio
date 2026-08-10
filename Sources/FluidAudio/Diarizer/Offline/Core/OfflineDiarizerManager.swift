@@ -325,6 +325,7 @@ public final class OfflineDiarizerManager {
         embeddings timedEmbeddings: [TimedEmbedding],
         numSpeakers: Int?
     ) async throws -> ClusterFromEmbeddingsResult {
+        try config.validate()
         if models == nil {
             try await prepareModels()
         }
