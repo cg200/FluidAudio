@@ -5,24 +5,37 @@ import XCTest
 @available(macOS 14.0, *)
 final class OfflineDiarizerManagerStagedAPITests: XCTestCase {
     func testProcessExcludesModelPreparationFromPostProcessing() async throws {
-        var preparationFinished = false
-        var clockReadCount = 0
-
-        let (value, duration) = try await OfflineDiarizerTimingBoundary.measure(
-            prepare: {
-                preparationFinished = true
-            },
-            work: {
-                "processed"
+        var elapsed = 0.0
+        let manager = OfflineDiarizerManager(
+            modelLoader: { directory, configuration in
+                let models = try await OfflineDiarizerModels.load(
+                    from: directory,
+                    configuration: configuration
+                )
+                elapsed += 10
+                return models
             },
             now: {
-                XCTAssertTrue(preparationFinished, "Timing must begin after preparation")
-                defer { clockReadCount += 1 }
-                return Date(timeIntervalSinceReferenceDate: clockReadCount == 0 ? 100 : 103)
+                Date(timeIntervalSinceReferenceDate: elapsed)
             }
         )
 
-        XCTAssertEqual(value, "processed")
-        XCTAssertEqual(duration, 3)
+        let audio = try DiarizationTestFixtures.fixtureAudio(sampleRate: 16_000)
+        let result = try await manager.process(
+            audioSource: ArrayAudioSampleSource(samples: audio),
+            audioLoadingSeconds: 0
+        )
+
+        guard let timings = result.timings else {
+            XCTFail("Expected process to return pipeline timings")
+            return
+        }
+
+        XCTAssertGreaterThan(timings.modelCompilationSeconds, 0)
+        XCTAssertLessThan(
+            timings.postProcessingSeconds,
+            timings.modelCompilationSeconds,
+            "Post-processing must exclude model loading, compilation, and prewarming"
+        )
     }
 }

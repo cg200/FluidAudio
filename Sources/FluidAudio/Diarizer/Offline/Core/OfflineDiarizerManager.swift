@@ -3,23 +3,12 @@ import Accelerate
 import Foundation
 import OSLog
 
-enum OfflineDiarizerTimingBoundary {
-    static func measure<Result>(
-        prepare: () async throws -> Void,
-        work: () async throws -> Result,
-        now: () -> Date = { Date() }
-    ) async throws -> (Result, TimeInterval) {
-        try await prepare()
-        let start = now()
-        let result = try await work()
-        return (result, now().timeIntervalSince(start))
-    }
-}
-
 @available(macOS 14.0, iOS 17.0, *)
 public final class OfflineDiarizerManager {
     private let logger = AppLogger(category: "OfflineDiarizer")
     private let config: OfflineDiarizerConfig
+    private let modelLoader: (URL, MLModelConfiguration?) async throws -> OfflineDiarizerModels
+    private let now: () -> Date
 
     // CoreML models are not Sendable but are used read-only after initialization.
     // We manage the safety ourselves by only writing during initialization.
@@ -27,6 +16,20 @@ public final class OfflineDiarizerManager {
 
     public init(config: OfflineDiarizerConfig = .default) {
         self.config = config
+        self.modelLoader = { directory, configuration in
+            try await OfflineDiarizerModels.load(from: directory, configuration: configuration)
+        }
+        self.now = { Date() }
+    }
+
+    internal init(
+        config: OfflineDiarizerConfig = .default,
+        modelLoader: @escaping (URL, MLModelConfiguration?) async throws -> OfflineDiarizerModels,
+        now: @escaping () -> Date
+    ) {
+        self.config = config
+        self.modelLoader = modelLoader
+        self.now = now
     }
 
     public func initialize(models: OfflineDiarizerModels) {
@@ -63,10 +66,7 @@ public final class OfflineDiarizerManager {
         }
 
         do {
-            let loadedModels = try await OfflineDiarizerModels.load(
-                from: targetDirectory,
-                configuration: configuration
-            )
+            let loadedModels = try await modelLoader(targetDirectory, configuration)
             initialize(models: loadedModels)
             await prewarmModelsIfNeeded(loadedModels)
             logger.info("Offline diarizer models loaded from \(targetDirectory.path)")
@@ -83,10 +83,7 @@ public final class OfflineDiarizerManager {
             }
 
             do {
-                let reloadedModels = try await OfflineDiarizerModels.load(
-                    from: targetDirectory,
-                    configuration: configuration
-                )
+                let reloadedModels = try await modelLoader(targetDirectory, configuration)
                 initialize(models: reloadedModels)
                 await prewarmModelsIfNeeded(reloadedModels)
 
@@ -130,23 +127,19 @@ public final class OfflineDiarizerManager {
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval
     ) async throws -> DiarizationResult {
-        let ((extraction, clustering), totalProcessing) = try await OfflineDiarizerTimingBoundary.measure(
-            prepare: { [self] in
-                try config.validate()
-                if models == nil {
-                    try await prepareModels()
-                }
-            },
-            work: { [self] in
-                let extraction = try await runExtractEmbeddings(audioSource: audioSource)
-                let clustering = try await runClusterFromEmbeddings(
-                    segmentation: extraction.segmentation,
-                    embeddings: extraction.embeddings,
-                    numSpeakers: nil
-                )
-                return (extraction, clustering)
-            }
+        try config.validate()
+        if models == nil {
+            try await prepareModels()
+        }
+
+        let totalStart = now()
+        let extraction = try await runExtractEmbeddings(audioSource: audioSource)
+        let clustering = try await runClusterFromEmbeddings(
+            segmentation: extraction.segmentation,
+            embeddings: extraction.embeddings,
+            numSpeakers: nil
         )
+        let totalProcessing = now().timeIntervalSince(totalStart)
         let timings = PipelineTimings(
             modelCompilationSeconds: extraction.modelCompilationSeconds,
             audioLoadingSeconds: audioLoadingSeconds,
