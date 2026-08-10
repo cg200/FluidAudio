@@ -4,6 +4,44 @@ import XCTest
 
 @available(macOS 14.0, *)
 final class OfflineDiarizerManagerStagedAPITests: XCTestCase {
+    func testClusterFromEmbeddingsChecksCancellationBeforeModels() async throws {
+        let gate = CancellationGate()
+        let manager = OfflineDiarizerManager(
+            modelLoader: { _, _ in
+                throw ModelLoaderError.unexpectedInvocation
+            },
+            now: Date.init
+        )
+
+        let segmentation = SegmentationOutput(
+            logProbs: [],
+            numChunks: 0,
+            numFrames: 0,
+            numSpeakers: 0
+        )
+
+        let clusteringTask = Task {
+            await gate.wait()
+            return try await manager.clusterFromEmbeddings(
+                segmentation: segmentation,
+                embeddings: []
+            )
+        }
+
+        await gate.waitUntilBlocked()
+        clusteringTask.cancel()
+        await gate.release()
+
+        do {
+            _ = try await clusteringTask.value
+            XCTFail("Expected cancellation before model loading")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            XCTFail("Expected CancellationError before model loading, got \(error)")
+        }
+    }
+
     func testClusterFromEmbeddingsValidatesConfigurationBeforeModels() async throws {
         let manager = OfflineDiarizerManager(
             config: OfflineDiarizerConfig(clusteringThreshold: 1.5),
@@ -70,5 +108,32 @@ final class OfflineDiarizerManagerStagedAPITests: XCTestCase {
 
     private enum ModelLoaderError: Error {
         case unexpectedInvocation
+    }
+
+    private actor CancellationGate {
+        private var blockedContinuation: CheckedContinuation<Void, Never>?
+        private var observerContinuation: CheckedContinuation<Void, Never>?
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                blockedContinuation = continuation
+                observerContinuation?.resume()
+                observerContinuation = nil
+            }
+        }
+
+        func waitUntilBlocked() async {
+            if blockedContinuation != nil {
+                return
+            }
+            await withCheckedContinuation { continuation in
+                observerContinuation = continuation
+            }
+        }
+
+        func release() {
+            blockedContinuation?.resume()
+            blockedContinuation = nil
+        }
     }
 }

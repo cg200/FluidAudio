@@ -305,6 +305,8 @@ public final class OfflineDiarizerManager {
             throw error
         }
 
+        try Task.checkCancellation()
+
         let (segmentation, segmentationTime) = segmentationResult
         logger.debug("Segmentation completed in \(segmentationTime)s (async)")
 
@@ -325,10 +327,12 @@ public final class OfflineDiarizerManager {
         embeddings timedEmbeddings: [TimedEmbedding],
         numSpeakers: Int?
     ) async throws -> ClusterFromEmbeddingsResult {
+        try Task.checkCancellation()
         try config.validate()
         if models == nil {
             try await prepareModels()
         }
+        try Task.checkCancellation()
 
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
@@ -364,6 +368,7 @@ public final class OfflineDiarizerManager {
         } else {
             initialClusters = Array(repeating: 0, count: trainingEmbeddings.count)
         }
+        try Task.checkCancellation()
 
         let effectiveNumSpeakers = numSpeakers ?? config.clustering.numSpeakers
 
@@ -400,6 +405,7 @@ public final class OfflineDiarizerManager {
                 elbos: []
             )
         }
+        try Task.checkCancellation()
 
         let centroidComputation = computeCentroids(
             trainingEmbeddings: trainingEmbeddings,
@@ -414,6 +420,7 @@ public final class OfflineDiarizerManager {
             embeddingFeatures: embeddingFeatures,
             centroids: centroids
         )
+        try Task.checkCancellation()
 
         let chunkAssignments = buildChunkAssignments(
             segmentation: segmentation,
@@ -421,6 +428,7 @@ public final class OfflineDiarizerManager {
             assignments: assignments,
             clusterCount: centroids.count
         )
+        try Task.checkCancellation()
 
         let clusteringTime = Date().timeIntervalSince(clusteringStart)
         if !assignments.isEmpty {
@@ -442,6 +450,7 @@ public final class OfflineDiarizerManager {
         )
 
         let speakerDatabase = reconstruction.buildSpeakerDatabase(segments: segments)
+        try Task.checkCancellation()
 
         if let exportPath = config.embeddingExportPath {
             try exportEmbeddings(
@@ -450,6 +459,7 @@ public final class OfflineDiarizerManager {
                 path: exportPath
             )
         }
+        try Task.checkCancellation()
 
         return ClusterFromEmbeddingsResult(
             segments: segments,
