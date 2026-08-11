@@ -7,8 +7,6 @@ public enum AsrModelVersion: Sendable {
     case v3
     /// 110M parameter hybrid TDT-CTC model with fused preprocessor+encoder
     case tdtCtc110m
-    /// 600M parameter CTC-only model for Mandarin Chinese (zh-CN)
-    case ctcZhCn
     /// 600M parameter TDT model for Japanese (ja) - hybrid CTC preprocessor/encoder + TDT decoder/joint v2
     case tdtJa
 
@@ -17,7 +15,6 @@ public enum AsrModelVersion: Sendable {
         case .v2: return .parakeetV2
         case .v3: return .parakeetV3
         case .tdtCtc110m: return .parakeetTdtCtc110m
-        case .ctcZhCn: return .parakeetCtcZhCn
         case .tdtJa: return .parakeetJa
         }
     }
@@ -30,19 +27,11 @@ public enum AsrModelVersion: Sendable {
         }
     }
 
-    /// Whether this model is CTC-only (no TDT decoder+joint)
-    public var isCtcOnly: Bool {
-        switch self {
-        case .ctcZhCn: return true
-        default: return false
-        }
-    }
-
     /// Encoder hidden dimension for this model version
     public var encoderHiddenSize: Int {
         switch self {
         case .tdtCtc110m: return 512
-        case .ctcZhCn, .tdtJa: return 1024
+        case .tdtJa: return 1024
         default: return 1024
         }
     }
@@ -52,7 +41,6 @@ public enum AsrModelVersion: Sendable {
         switch self {
         case .v2, .tdtCtc110m: return 1024
         case .v3: return 8192
-        case .ctcZhCn: return 7000
         case .tdtJa: return 3072
         }
     }
@@ -118,7 +106,10 @@ extension AsrModels {
     }
 
     private static func createModelSpecs(
-        using config: MLModelConfiguration, version: AsrModelVersion
+        using config: MLModelConfiguration,
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision,
+        encoderComputeUnits: MLComputeUnits? = nil
     ) -> [ModelSpec] {
         if version.hasFusedEncoder {
             // Fused preprocessor+encoder runs on ANE (it contains the conformer encoder)
@@ -126,12 +117,22 @@ extension AsrModels {
                 ModelSpec(fileName: Names.preprocessorFile, computeUnits: config.computeUnits)
             ]
         }
+        let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
         return [
             // Preprocessor ops map to CPU-only across all platforms. XCode profiling shows
             // that 100% of the the operations map to the CPU anyways.
             ModelSpec(fileName: Names.preprocessorFile, computeUnits: .cpuOnly),
 
-            ModelSpec(fileName: Names.encoderFile, computeUnits: config.computeUnits),
+            // The conformer encoder defaults to the configuration's compute units
+            // (`.cpuAndNeuralEngine`). It can be overridden to `.cpuAndGPU`, which
+            // is ~24% faster on Apple Silicon GPUs (17.8ms vs 23.5ms per 15s window,
+            // M-series) for ~+8% end-to-end RTFx, WER-neutral. ANE remains the default
+            // because it is far more power-efficient on iOS; opt into GPU for
+            // throughput-oriented / plugged-in workloads. See docs/perf/parakeet-v3-encoder.md.
+            ModelSpec(
+                fileName: fileNames.encoder,
+                computeUnits: encoderComputeUnits ?? config.computeUnits
+            ),
         ]
     }
 
@@ -143,9 +144,6 @@ extension AsrModels {
 
     private static func inferredVersion(from directory: URL) -> AsrModelVersion? {
         let directoryPath = directory.path.lowercased()
-        // `.ctcZhCn` is intentionally absent: it is rejected at the top of
-        // `load(...)` and has its own dedicated loader (`CtcZhCnManager`), so
-        // inference callers should never hit this path with a ctcZhCn dir.
         let knownVersions: [AsrModelVersion] = [.tdtCtc110m, .v2, .v3, .tdtJa]
 
         for version in knownVersions {
@@ -160,13 +158,14 @@ extension AsrModels {
     // Use centralized model names
     private typealias Names = ModelNames.ASR
 
-    /// Get version-specific file names for decoder and joint models
     private static func getModelFileNames(
-        version: AsrModelVersion
-    ) -> (decoder: String, joint: String, vocabulary: String) {
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision
+    ) -> (encoder: String, decoder: String, joint: String, vocabulary: String) {
         switch version {
         case .tdtJa:
             return (
+                encoder: ModelNames.TDTJa.encoderFile,
                 decoder: ModelNames.TDTJa.decoderFile,
                 joint: ModelNames.TDTJa.jointFile,
                 vocabulary: ModelNames.TDTJa.vocabularyFile
@@ -178,12 +177,14 @@ extension AsrModels {
             // `TdtModelInference.runJointPrepared` so callers that don't pass
             // `language:` pay no extra allocations per step.
             return (
+                encoder: encoderPrecision.encoderFileName,
                 decoder: Names.decoderFile,
                 joint: Names.jointV3File,
                 vocabulary: Names.vocabularyFile
             )
         default:
             return (
+                encoder: Names.encoderFile,
                 decoder: Names.decoderFile,
                 joint: Names.jointFile,
                 vocabulary: Names.vocabularyFile
@@ -191,13 +192,15 @@ extension AsrModels {
         }
     }
 
-    /// Get version-specific required models set
-    private static func getRequiredModels(version: AsrModelVersion) -> Set<String> {
+    private static func getRequiredModels(
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision
+    ) -> Set<String> {
         switch version {
         case .tdtJa:
             return ModelNames.TDTJa.requiredModels
         case .v3:
-            return Names.requiredModelsV3
+            return Names.requiredModelsV3(precision: encoderPrecision)
         default:
             return version.hasFusedEncoder ? Names.requiredModelsFused : Names.requiredModels
         }
@@ -211,6 +214,12 @@ extension AsrModels {
     ///                   computeUnits will be respected. When nil, platform-optimized defaults
     ///                   are used (per-model optimization based on model type).
     ///   - version: ASR model version to load (defaults to v3)
+    ///   - encoderComputeUnits: Optional override for the conformer encoder's compute units.
+    ///                   When `nil` (default) the encoder uses the configuration's compute
+    ///                   units (`.cpuAndNeuralEngine`). Pass `.cpuAndGPU` to run the encoder
+    ///                   on the GPU (~+8% RTFx, WER-neutral on Apple Silicon) for
+    ///                   throughput-oriented workloads; ANE stays the default for power
+    ///                   efficiency on iOS. See docs/perf/parakeet-v3-encoder.md.
     ///
     /// - Returns: Loaded ASR models
     ///
@@ -221,31 +230,29 @@ extension AsrModels {
         from directory: URL,
         configuration: MLModelConfiguration? = nil,
         version: AsrModelVersion = .v3,
-        progressHandler: DownloadUtils.ProgressHandler? = nil
+        encoderPrecision: ParakeetEncoderPrecision = .int8,
+        encoderComputeUnits: MLComputeUnits? = nil,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> AsrModels {
-        // Validate that CTC-only models use their dedicated managers
-        if version.isCtcOnly {
-            throw AsrModelsError.loadingFailed(
-                "CTC-only model \(version) must be loaded via its dedicated manager class (e.g., CtcZhCnManager)"
-            )
-        }
-
         logger.info("Loading ASR models from: \(directory.path)")
 
         let config = configuration ?? defaultConfiguration()
 
         let parentDirectory = directory.deletingLastPathComponent()
-        // Load preprocessor and encoder first; decoder and joint are loaded below as well.
-        let specs = createModelSpecs(using: config, version: version)
+        let downloadVariant: String? = (version == .v3) ? encoderPrecision.rawValue : nil
+        let specs = createModelSpecs(
+            using: config, version: version, encoderPrecision: encoderPrecision,
+            encoderComputeUnits: encoderComputeUnits)
 
         var loadedModels: [String: MLModel] = [:]
 
         for spec in specs {
-            let models = try await DownloadUtils.loadModels(
+            let models = try await ModelHub.loadModels(
                 version.repo,
                 modelNames: [spec.fileName],
                 directory: parentDirectory,
                 computeUnits: spec.computeUnits,
+                variant: downloadVariant,
                 progressHandler: progressHandler
             )
 
@@ -259,21 +266,21 @@ extension AsrModels {
         guard let preprocessorModel = loadedModels[Names.preprocessorFile] else {
             throw AsrModelsError.loadingFailed("Failed to load preprocessor model")
         }
-        let encoderModel = loadedModels[Names.encoderFile]  // nil for fused models
+
+        let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
+        let encoderModel = loadedModels[fileNames.encoder]  // nil for fused models
 
         if !version.hasFusedEncoder && encoderModel == nil {
             throw AsrModelsError.loadingFailed("Failed to load encoder model (required for split frontend)")
         }
 
-        // Get version-specific file names
-        let fileNames = getModelFileNames(version: version)
-
         // Load decoder first
-        let decoderModels = try await DownloadUtils.loadModels(
+        let decoderModels = try await ModelHub.loadModels(
             version.repo,
             modelNames: [fileNames.decoder],
             directory: parentDirectory,
             computeUnits: config.computeUnits,
+            variant: downloadVariant,
             progressHandler: progressHandler
         )
 
@@ -284,11 +291,12 @@ extension AsrModels {
         // Load the joint model. For v3 this is JointDecisionv3.mlmodelc (with
         // top-K outputs); for v2 / 110m / tdtJa it is the version-specific
         // JointDecision.mlmodelc.
-        let jointModels = try await DownloadUtils.loadModels(
+        let jointModels = try await ModelHub.loadModels(
             version.repo,
             modelNames: [fileNames.joint],
             directory: parentDirectory,
             computeUnits: config.computeUnits,
+            variant: downloadVariant,
             progressHandler: progressHandler
         )
 
@@ -324,7 +332,7 @@ extension AsrModels {
             // v2: Fall back to downloading from parakeet-ctc-110m HF repo
             if ctcHeadModel == nil {
                 do {
-                    let ctcModels = try await DownloadUtils.loadModels(
+                    let ctcModels = try await ModelHub.loadModels(
                         .parakeetCtc110m,
                         modelNames: [Names.ctcHeadFile],
                         directory: parentDirectory,
@@ -356,8 +364,7 @@ extension AsrModels {
     }
 
     private static func loadVocabulary(from directory: URL, version: AsrModelVersion) throws -> [Int: String] {
-        // Get version-specific vocabulary file name
-        let vocabularyFileName = getModelFileNames(version: version).vocabulary
+        let vocabularyFileName = getModelFileNames(version: version, encoderPrecision: .int8).vocabulary
         let vocabPath = repoPath(from: directory, version: version).appendingPathComponent(vocabularyFileName)
 
         if !FileManager.default.fileExists(atPath: vocabPath.path) {
@@ -404,11 +411,13 @@ extension AsrModels {
     public static func loadFromCache(
         configuration: MLModelConfiguration? = nil,
         version: AsrModelVersion = .v3,
-        progressHandler: DownloadUtils.ProgressHandler? = nil
+        encoderComputeUnits: MLComputeUnits? = nil,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> AsrModels {
         let cacheDir = defaultCacheDirectory(for: version)
         return try await load(
             from: cacheDir, configuration: configuration, version: version,
+            encoderComputeUnits: encoderComputeUnits,
             progressHandler: progressHandler)
     }
 
@@ -416,10 +425,13 @@ extension AsrModels {
     public static func loadWithAutoRecovery(
         from directory: URL? = nil,
         configuration: MLModelConfiguration? = nil,
-        progressHandler: DownloadUtils.ProgressHandler? = nil
+        encoderComputeUnits: MLComputeUnits? = nil,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> AsrModels {
         let targetDir = directory ?? defaultCacheDirectory()
-        return try await load(from: targetDir, configuration: configuration, progressHandler: progressHandler)
+        return try await load(
+            from: targetDir, configuration: configuration,
+            encoderComputeUnits: encoderComputeUnits, progressHandler: progressHandler)
     }
 
     private static func describeComputeUnits(_ units: MLComputeUnits) -> String {
@@ -472,20 +484,15 @@ extension AsrModels {
         to directory: URL? = nil,
         force: Bool = false,
         version: AsrModelVersion = .v3,
-        progressHandler: DownloadUtils.ProgressHandler? = nil
+        encoderPrecision: ParakeetEncoderPrecision = .int8,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> URL {
-        // Validate that CTC-only models use their dedicated managers
-        if version.isCtcOnly {
-            throw AsrModelsError.downloadFailed(
-                "CTC-only model \(version) must be downloaded via its dedicated model class (e.g., CtcZhCnModels)"
-            )
-        }
-
         let targetDir = directory ?? defaultCacheDirectory(for: version)
         logger.info("Downloading ASR models to: \(targetDir.path)")
         let parentDir = targetDir.deletingLastPathComponent()
+        let downloadVariant: String? = (version == .v3) ? encoderPrecision.rawValue : nil
 
-        if !force && modelsExist(at: targetDir, version: version) {
+        if !force && modelsExist(at: targetDir, version: version, encoderPrecision: encoderPrecision) {
             logger.info("ASR models already present at: \(targetDir.path)")
             return targetDir
         }
@@ -503,7 +510,7 @@ extension AsrModels {
         }
 
         let defaultUnits = defaultConfiguration().computeUnits
-        let fileNames = getModelFileNames(version: version)
+        let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
 
         let specs: [DownloadSpec]
         if version.hasFusedEncoder {
@@ -517,35 +524,89 @@ extension AsrModels {
             specs = [
                 // Preprocessor ops map to CPU-only across all platforms.
                 DownloadSpec(fileName: Names.preprocessorFile, computeUnits: .cpuOnly),
-                DownloadSpec(fileName: Names.encoderFile, computeUnits: defaultUnits),
+                DownloadSpec(fileName: fileNames.encoder, computeUnits: defaultUnits),
                 DownloadSpec(fileName: fileNames.decoder, computeUnits: defaultUnits),
                 DownloadSpec(fileName: fileNames.joint, computeUnits: defaultUnits),
             ]
         }
 
         for spec in specs {
-            _ = try await DownloadUtils.loadModels(
+            _ = try await ModelHub.loadModels(
                 version.repo,
                 modelNames: [spec.fileName],
                 directory: parentDir,
                 computeUnits: spec.computeUnits,
+                variant: downloadVariant,
                 progressHandler: progressHandler
             )
         }
 
+        // The compiled-model download above doesn't cover the vocab JSON that
+        // `load()` needs; guarantee it here (#748).
+        try await ensureVocabularyDownloaded(
+            version: version, encoderPrecision: encoderPrecision, targetDir: targetDir)
+
         logger.info("Successfully downloaded ASR models")
         return targetDir
+    }
+
+    /// On-disk location of the version's vocabulary JSON in a cache rooted at `targetDir`.
+    static func vocabularyFileURL(
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision,
+        targetDir: URL
+    ) -> URL {
+        let vocabularyFileName = getModelFileNames(
+            version: version, encoderPrecision: encoderPrecision
+        ).vocabulary
+        return repoPath(from: targetDir, version: version)
+            .appendingPathComponent(vocabularyFileName)
+    }
+
+    /// Fetch the vocabulary JSON from HuggingFace if missing; no-op when already on disk (#748).
+    static func ensureVocabularyDownloaded(
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision,
+        targetDir: URL
+    ) async throws {
+        let vocabURL = vocabularyFileURL(
+            version: version, encoderPrecision: encoderPrecision, targetDir: targetDir)
+        let vocabularyFileName = vocabURL.lastPathComponent
+
+        if FileManager.default.fileExists(atPath: vocabURL.path) {
+            return
+        }
+
+        logger.info("Vocabulary \(vocabularyFileName) missing after model download; fetching directly")
+        let remoteURL = try ModelRegistry.resolveModel(version.repo.remotePath, vocabularyFileName)
+        let data = try await ModelHub.fetchFile(
+            from: remoteURL, description: vocabularyFileName)
+        try FileManager.default.createDirectory(
+            at: vocabURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: vocabURL, options: [.atomic])
+        logger.info("Downloaded vocabulary \(vocabularyFileName) (\(data.count / 1024) KB)")
     }
 
     public static func downloadAndLoad(
         to directory: URL? = nil,
         configuration: MLModelConfiguration? = nil,
         version: AsrModelVersion = .v3,
-        progressHandler: DownloadUtils.ProgressHandler? = nil
+        encoderPrecision: ParakeetEncoderPrecision = .int8,
+        encoderComputeUnits: MLComputeUnits? = nil,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> AsrModels {
-        let targetDir = try await download(to: directory, version: version, progressHandler: progressHandler)
+        let targetDir = try await download(
+            to: directory,
+            version: version,
+            encoderPrecision: encoderPrecision,
+            progressHandler: progressHandler
+        )
         return try await load(
-            from: targetDir, configuration: configuration, version: version,
+            from: targetDir,
+            configuration: configuration,
+            version: version,
+            encoderPrecision: encoderPrecision,
+            encoderComputeUnits: encoderComputeUnits,
             progressHandler: progressHandler)
     }
 
@@ -554,11 +615,15 @@ extension AsrModels {
         return modelsExist(at: directory, version: detectedVersion)
     }
 
-    public static func modelsExist(at directory: URL, version: AsrModelVersion) -> Bool {
+    public static func modelsExist(
+        at directory: URL,
+        version: AsrModelVersion,
+        encoderPrecision: ParakeetEncoderPrecision = .int8
+    ) -> Bool {
         let fileManager = FileManager.default
-        let requiredFiles = getRequiredModels(version: version)
+        let requiredFiles = getRequiredModels(version: version, encoderPrecision: encoderPrecision)
 
-        // Check in the DownloadUtils repo structure
+        // Check in the ModelHub repo structure
         let repoPath = repoPath(from: directory, version: version)
 
         let modelsPresent = requiredFiles.allSatisfy { fileName in
@@ -567,20 +632,23 @@ extension AsrModels {
         }
 
         // Also check for vocabulary file associated with the version
-        let vocabularyFileName = getModelFileNames(version: version).vocabulary
+        let vocabularyFileName = getModelFileNames(version: version, encoderPrecision: encoderPrecision).vocabulary
         let vocabPath = repoPath.appendingPathComponent(vocabularyFileName)
         let vocabPresent = fileManager.fileExists(atPath: vocabPath.path)
 
         return modelsPresent && vocabPresent
     }
 
-    public static func isModelValid(version: AsrModelVersion = .v3) async throws -> Bool {
+    public static func isModelValid(
+        version: AsrModelVersion = .v3,
+        encoderPrecision: ParakeetEncoderPrecision = .int8
+    ) async throws -> Bool {
         guard SystemInfo.isAppleSilicon else {
             throw ASRError.unsupportedPlatform("Parakeet models require Apple Silicon")
         }
 
         let cacheDir = defaultCacheDirectory(for: version)
-        guard modelsExist(at: cacheDir, version: version) else {
+        guard modelsExist(at: cacheDir, version: version, encoderPrecision: encoderPrecision) else {
             logger.info("Model validation failed: model files not found")
             return false
         }
@@ -589,14 +657,14 @@ extension AsrModels {
         let config = MLModelConfiguration()
         config.computeUnits = .cpuOnly
 
-        let fileNames = getModelFileNames(version: version)
+        let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
         var modelsToValidate = [
             ("Preprocessor", ModelNames.ASR.preprocessorFile),
             ("Decoder", fileNames.decoder),
             ("Joint", fileNames.joint),
         ]
         if !version.hasFusedEncoder {
-            modelsToValidate.insert(("Encoder", ModelNames.ASR.encoderFile), at: 1)
+            modelsToValidate.insert(("Encoder", fileNames.encoder), at: 1)
         }
 
         for (name, fileName) in modelsToValidate {

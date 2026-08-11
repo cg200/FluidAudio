@@ -32,8 +32,6 @@ final class ModelNamesTests: XCTestCase {
         XCTAssertEqual(Repo.parakeetEou160.subPath, "160ms")
         XCTAssertEqual(Repo.parakeetEou320.subPath, "320ms")
         XCTAssertEqual(Repo.parakeetEou1280.subPath, "1280ms")
-        XCTAssertEqual(Repo.qwen3Asr.subPath, "f32")
-        XCTAssertEqual(Repo.qwen3AsrInt8.subPath, "int8")
         XCTAssertNil(Repo.vad.subPath)
         XCTAssertNil(Repo.parakeetV3.subPath)
     }
@@ -48,7 +46,9 @@ final class ModelNamesTests: XCTestCase {
     }
 
     func testModelFileExtensions() {
-        let validExtensions: Set<String> = [".mlmodelc", ".json", ".bin"]
+        // `.txt` covers vocab/token text files (e.g. LuxTTS `tokens.txt`),
+        // which are legitimate model artifacts.
+        let validExtensions: Set<String> = [".mlmodelc", ".json", ".bin", ".txt"]
         let validDirectories: Set<String> = ["constants_bin"]
 
         for repo in Repo.allCases {
@@ -61,6 +61,31 @@ final class ModelNamesTests: XCTestCase {
                     "Model '\(model)' for \(repo) should have a valid extension or be a known directory"
                 )
             }
+        }
+    }
+
+    func testParakeetUnifiedVariants() {
+        let streaming = ModelNames.getRequiredModelNames(for: .parakeetUnified, variant: nil)
+        let offline = ModelNames.getRequiredModelNames(for: .parakeetUnified, variant: "offline")
+        let streamingFp16 = ModelNames.getRequiredModelNames(for: .parakeetUnified, variant: "fp16")
+        let offlineFp16 = ModelNames.getRequiredModelNames(for: .parakeetUnified, variant: "offline-fp16")
+
+        // int8 encoders are the default; fp16 selected by variant suffix.
+        // The offline encoder is fixed, so it's in the required set...
+        XCTAssertTrue(offline.contains(ModelNames.ParakeetUnified.offlineEncoderInt8File))
+        XCTAssertTrue(offlineFp16.contains(ModelNames.ParakeetUnified.offlineEncoderFp16File))
+        // ...but the streaming encoder is context-specific ([L,C,R] tier), so it
+        // is NOT in the base set — the streaming manager adds its exact encoder
+        // via ModelHub.download(additionalModelNames:), avoiding a default over-fetch.
+        for set in [streaming, streamingFp16] {
+            XCTAssertEqual(set.filter { $0.contains("encoder") }.count, 0)
+        }
+        for set in [offline, offlineFp16] {
+            XCTAssertEqual(set.filter { $0.contains("encoder") }.count, 1)
+        }
+        // Mel is computed in Swift; the CoreML preprocessor is never required.
+        for set in [streaming, offline, streamingFp16, offlineFp16] {
+            XCTAssertFalse(set.contains { $0.contains("preprocessor") })
         }
     }
 
@@ -96,6 +121,38 @@ final class ModelNamesTests: XCTestCase {
         )
     }
 
+    func testSortformerPrecisionSubdirectories() {
+        XCTAssertEqual(ModelNames.Sortformer.ModelPrecision.fp16.subdirectory, "v3/fp16")
+        XCTAssertEqual(ModelNames.Sortformer.ModelPrecision.palettized.subdirectory, "v3/palettized")
+        // Default subdirectory must track the fp16 precision.
+        XCTAssertEqual(
+            ModelNames.Sortformer.modelsSubdirectory, ModelNames.Sortformer.ModelPrecision.fp16.subdirectory)
+    }
+
+    func testSortformerBundleHonorsPrecision() {
+        for variant in ModelNames.Sortformer.Variant.allCases {
+            let fp16 = ModelNames.Sortformer.bundle(for: variant, precision: .fp16)
+            let palettized = ModelNames.Sortformer.bundle(for: variant, precision: .palettized)
+            XCTAssertTrue(fp16.hasPrefix("v3/fp16/"), "fp16 bundle '\(fp16)' should live under v3/fp16/")
+            XCTAssertTrue(
+                palettized.hasPrefix("v3/palettized/"),
+                "palettized bundle '\(palettized)' should live under v3/palettized/")
+            // Default (no precision) bundle must equal the fp16 path.
+            XCTAssertEqual(ModelNames.Sortformer.bundle(for: variant), fp16)
+        }
+    }
+
+    func testSortformerConfigPrecisionDrivesBundle() {
+        var config = SortformerConfig.highContextV2_1
+        XCTAssertEqual(config.precision, .fp16, "precision should default to fp16")
+        XCTAssertEqual(ModelNames.Sortformer.bundle(for: config), config.modelVariant?.fileName(precision: .fp16))
+
+        config.precision = .palettized
+        XCTAssertEqual(
+            ModelNames.Sortformer.bundle(for: config), config.modelVariant?.fileName(precision: .palettized),
+            "Flipping config.precision must redirect the bundle to the palettized set")
+    }
+
     // MARK: - Specific Model Names
 
     func testASRModelNamesEndInMlmodelc() {
@@ -107,11 +164,6 @@ final class ModelNamesTests: XCTestCase {
     func testVADModelNames() {
         XCTAssertEqual(ModelNames.VAD.requiredModels.count, 1)
         XCTAssertTrue(ModelNames.VAD.requiredModels.first!.hasSuffix(".mlmodelc"))
-    }
-
-    func testQwen3ASRRequiredModels() {
-        XCTAssertFalse(ModelNames.Qwen3ASR.requiredModels.isEmpty)
-        XCTAssertFalse(ModelNames.Qwen3ASR.requiredModelsFull.isEmpty)
     }
 
     // MARK: - TDT-CTC-110M Repo Tests
@@ -181,5 +233,88 @@ final class ModelNamesTests: XCTestCase {
 
         // Should be 1 less than regular models (which has 4: Preprocessor, Encoder, Decoder, Joint)
         XCTAssertEqual(fusedModels.count, ModelNames.ASR.requiredModels.count - 1)
+    }
+
+    // MARK: - v3 Encoder Precision Tests
+
+    func testV3DefaultsToInt8Encoder() {
+        // v3 default: 8-bit palettized `Encoder.mlmodelc`. `variant: nil`
+        // is treated the same as `variant: "int8"` for back-compat with
+        // callers that don't know about precision selection.
+        let v3Models = ModelNames.getRequiredModelNames(for: .parakeetV3, variant: nil)
+
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.encoderFile))
+        XCTAssertFalse(v3Models.contains(ModelNames.ASR.encoderInt4File))
+
+        // v3 still uses the v3 joint and the shared preprocessor + decoder.
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.preprocessorFile))
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.decoderFile))
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.jointV3File))
+        XCTAssertEqual(v3Models.count, 4)
+    }
+
+    func testV3Int8VariantMatchesDefault() {
+        let nilVariant = ModelNames.getRequiredModelNames(for: .parakeetV3, variant: nil)
+        let int8Variant = ModelNames.getRequiredModelNames(for: .parakeetV3, variant: "int8")
+        XCTAssertEqual(nilVariant, int8Variant)
+    }
+
+    func testV3Int4VariantSelectsInt4Encoder() {
+        // Opt in to the int4-per-channel encoder via variant string.
+        let v3Models = ModelNames.getRequiredModelNames(for: .parakeetV3, variant: "int4")
+
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.encoderInt4File))
+        XCTAssertEqual(ModelNames.ASR.encoderInt4File, "EncoderInt4.mlmodelc")
+        XCTAssertFalse(v3Models.contains(ModelNames.ASR.encoderFile))
+
+        // Joint, preprocessor, and decoder are unchanged.
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.preprocessorFile))
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.decoderFile))
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.jointV3File))
+        XCTAssertEqual(v3Models.count, 4)
+    }
+
+    func testV3UnknownVariantFallsBackToInt8() {
+        // Defensive: anything other than "int8"/"int4" should resolve to the
+        // shipped default rather than throw or return an empty set.
+        let v3Models = ModelNames.getRequiredModelNames(for: .parakeetV3, variant: "fp32")
+        XCTAssertTrue(v3Models.contains(ModelNames.ASR.encoderFile))
+        XCTAssertFalse(v3Models.contains(ModelNames.ASR.encoderInt4File))
+    }
+
+    func testParakeetEncoderPrecisionEncoderFileNames() {
+        XCTAssertEqual(ParakeetEncoderPrecision.int8.encoderFileName, ModelNames.ASR.encoderFile)
+        XCTAssertEqual(ParakeetEncoderPrecision.int4.encoderFileName, ModelNames.ASR.encoderInt4File)
+    }
+
+    func testRequiredModelsV3ForBothPrecisions() {
+        let int8Set = ModelNames.ASR.requiredModelsV3(precision: .int8)
+        XCTAssertTrue(int8Set.contains(ModelNames.ASR.encoderFile))
+        XCTAssertFalse(int8Set.contains(ModelNames.ASR.encoderInt4File))
+
+        let int4Set = ModelNames.ASR.requiredModelsV3(precision: .int4)
+        XCTAssertTrue(int4Set.contains(ModelNames.ASR.encoderInt4File))
+        XCTAssertFalse(int4Set.contains(ModelNames.ASR.encoderFile))
+
+        // Both sets share preprocessor / decoder / joint v3.
+        for shared in [
+            ModelNames.ASR.preprocessorFile,
+            ModelNames.ASR.decoderFile,
+            ModelNames.ASR.jointV3File,
+        ] {
+            XCTAssertTrue(int8Set.contains(shared))
+            XCTAssertTrue(int4Set.contains(shared))
+        }
+    }
+
+    func testV2KeepsLegacyEncoder() {
+        // v2 must keep the original `Encoder.mlmodelc`; the int4 toggle is
+        // v3-only.
+        let v2Models = ModelNames.getRequiredModelNames(for: .parakeetV2, variant: nil)
+
+        XCTAssertTrue(v2Models.contains(ModelNames.ASR.encoderFile))
+        XCTAssertFalse(v2Models.contains(ModelNames.ASR.encoderInt4File))
+        XCTAssertTrue(v2Models.contains(ModelNames.ASR.jointFile))
+        XCTAssertFalse(v2Models.contains(ModelNames.ASR.jointV3File))
     }
 }

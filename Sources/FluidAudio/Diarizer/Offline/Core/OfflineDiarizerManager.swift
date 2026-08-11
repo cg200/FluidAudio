@@ -88,18 +88,32 @@ public final class OfflineDiarizerManager {
         }
     }
 
-    public func process(audio: [Float]) async throws -> DiarizationResult {
+    /// - Parameters:
+    ///   - audio: Mono audio samples at the model's target sample rate.
+    ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
+    public func process(
+        audio: [Float], progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    )
+        async throws -> DiarizationResult
+    {
         try await process(
             audioSource: ArrayAudioSampleSource(samples: audio),
-            audioLoadingSeconds: 0
+            audioLoadingSeconds: 0,
+            progressCallback: progressCallback
         )
     }
 
     /// Process audio from a file URL using memory-mapped streaming for efficiency.
     /// Automatically converts the audio to the target sample rate and processes in chunks.
-    /// - Parameter url: Path to the audio file
+    /// - Parameters:
+    ///   - url: Path to the audio file.
+    ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
     /// - Returns: Diarization result with speaker segments
-    public func process(_ url: URL) async throws -> DiarizationResult {
+    public func process(
+        _ url: URL, progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    )
+        async throws -> DiarizationResult
+    {
         let factory = AudioSourceFactory()
         let (source, loadDuration) = try factory.makeDiskBackedSource(
             from: url,
@@ -109,105 +123,50 @@ public final class OfflineDiarizerManager {
 
         return try await process(
             audioSource: source,
-            audioLoadingSeconds: loadDuration
+            audioLoadingSeconds: loadDuration,
+            progressCallback: progressCallback
         )
     }
 
+    /// - Parameters:
+    ///   - audioSource: Audio sample source to process.
+    ///   - audioLoadingSeconds: Time spent loading/converting the audio, included in timing logs.
+    ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
     public func process(
         audioSource: AudioSampleSource,
-        audioLoadingSeconds: TimeInterval
+        audioLoadingSeconds: TimeInterval,
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> DiarizationResult {
-        let totalStart = Date()
-        let extraction = try await runExtractEmbeddings(audioSource: audioSource)
-        let clustering = try await runClusterFromEmbeddings(
-            segmentation: extraction.segmentation,
-            embeddings: extraction.embeddings,
-            numSpeakers: nil
-        )
-        let totalProcessing = Date().timeIntervalSince(totalStart)
-        let timings = PipelineTimings(
-            modelCompilationSeconds: extraction.modelCompilationSeconds,
+        let prepared = try await prepare(
+            audioSource: audioSource,
             audioLoadingSeconds: audioLoadingSeconds,
-            segmentationSeconds: extraction.segmentationSeconds,
-            embeddingExtractionSeconds: extraction.embeddingExtractionSeconds,
-            speakerClusteringSeconds: clustering.speakerClusteringSeconds,
-            postProcessingSeconds: max(
-                0,
-                totalProcessing
-                    - extraction.segmentationSeconds
-                    - extraction.embeddingExtractionSeconds
-                    - clustering.speakerClusteringSeconds
-            )
+            progressCallback: progressCallback
         )
-        return DiarizationResult(
-            segments: clustering.segments,
-            speakerDatabase: clustering.speakerDatabase,
-            timings: timings
-        )
+        return try cluster(prepared)
     }
 
-    /// Run segmentation and embedding extraction, returning the intermediate values needed
-    /// to drive clustering. Exposed so callers can run logic between embedding extraction and
-    /// clustering (e.g. eigengap-based speaker count estimation) before invoking
-    /// ``clusterFromEmbeddings(segmentation:embeddings:numSpeakers:)``.
-    public func extractEmbeddings(
-        audioSource: AudioSampleSource,
-        audioLoadingSeconds: TimeInterval = 0
-    ) async throws -> (SegmentationOutput, [TimedEmbedding]) {
-        let extraction = try await runExtractEmbeddings(audioSource: audioSource)
-        return (extraction.segmentation, extraction.embeddings)
-    }
-
-    /// Cluster previously-extracted embeddings into speaker segments. When `numSpeakers`
-    /// is non-nil it overrides any speaker-count constraint set on the manager's config
-    /// for this call only (the underlying config is not mutated).
-    public func clusterFromEmbeddings(
-        segmentation: SegmentationOutput,
-        embeddings: [TimedEmbedding],
-        numSpeakers: Int? = nil
-    ) async throws -> DiarizationResult {
-        let totalStart = Date()
-        let clustering = try await runClusterFromEmbeddings(
-            segmentation: segmentation,
-            embeddings: embeddings,
-            numSpeakers: numSpeakers
-        )
-        let totalProcessing = Date().timeIntervalSince(totalStart)
-        let timings = PipelineTimings(
-            modelCompilationSeconds: 0,
+    /// Runs deterministic segmentation and embedding extraction over `audio`.
+    ///
+    /// - Parameters:
+    ///   - audio: Mono audio samples at the model's target sample rate.
+    ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
+    public func prepare(
+        audio: [Float],
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PreparedDiarization {
+        try await prepare(
+            audioSource: ArrayAudioSampleSource(samples: audio),
             audioLoadingSeconds: 0,
-            segmentationSeconds: 0,
-            embeddingExtractionSeconds: 0,
-            speakerClusteringSeconds: clustering.speakerClusteringSeconds,
-            postProcessingSeconds: max(0, totalProcessing - clustering.speakerClusteringSeconds)
-        )
-        return DiarizationResult(
-            segments: clustering.segments,
-            speakerDatabase: clustering.speakerDatabase,
-            timings: timings
+            progressCallback: progressCallback
         )
     }
 
-    /// Internal result of the segmentation + embedding extraction stages, including the
-    /// per-stage wall-clock timings needed to reconstruct ``PipelineTimings`` in `process()`.
-    private struct EmbeddingExtractionResult: Sendable {
-        let segmentation: SegmentationOutput
-        let embeddings: [TimedEmbedding]
-        let segmentationSeconds: TimeInterval
-        let embeddingExtractionSeconds: TimeInterval
-        let modelCompilationSeconds: TimeInterval
-    }
-
-    /// Internal result of the clustering + reconstruction stages.
-    private struct ClusterFromEmbeddingsResult: Sendable {
-        let segments: [TimedSpeakerSegment]
-        let speakerDatabase: [String: [Float]]
-        let speakerClusteringSeconds: TimeInterval
-    }
-
-    private func runExtractEmbeddings(
-        audioSource: AudioSampleSource
-    ) async throws -> EmbeddingExtractionResult {
+    /// Runs deterministic segmentation and embedding extraction over `audioSource`.
+    public func prepare(
+        audioSource: AudioSampleSource,
+        audioLoadingSeconds: TimeInterval = 0,
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PreparedDiarization {
         try config.validate()
         if models == nil {
             try await prepareModels()
@@ -217,15 +176,18 @@ public final class OfflineDiarizerManager {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
 
+        let prepareStart = Date()
+        let totalChunks = max(
+            1, (audioSource.sampleCount + config.samplesPerStep - 1) / config.samplesPerStep)
+
         let streamPair = AsyncThrowingStream<SegmentationChunk, Error>.makeStream()
         let chunkStream = streamPair.stream
         let chunkContinuation = streamPair.continuation
 
-        // Capture models for concurrent tasks
         let capturedModels = models
         let capturedConfig = config
 
-        let segmentationTask = Task(priority: .userInitiated) {
+        let segmentationTask = Task.detached(priority: .userInitiated) {
             [capturedModels, capturedConfig] () throws -> (SegmentationOutput, TimeInterval) in
             let processor = OfflineSegmentationProcessor()
             let start = Date()
@@ -235,6 +197,7 @@ public final class OfflineDiarizerManager {
                     segmentationModel: capturedModels.segmentationModel,
                     config: capturedConfig,
                     chunkHandler: { chunk in
+                        progressCallback?(chunk.chunkIndex + 1, totalChunks)
                         switch chunkContinuation.yield(chunk) {
                         case .enqueued, .dropped:
                             return .continue
@@ -253,7 +216,7 @@ public final class OfflineDiarizerManager {
             }
         }
 
-        let embeddingTask = Task(priority: .userInitiated) {
+        let embeddingTask = Task.detached(priority: .userInitiated) {
             [capturedModels, capturedConfig] () throws -> ([TimedEmbedding], TimeInterval) in
             let extractor = OfflineEmbeddingExtractor(
                 fbankModel: capturedModels.fbankModel,
@@ -289,27 +252,30 @@ public final class OfflineDiarizerManager {
         let (timedEmbeddings, embeddingTime) = embeddingResult
         logger.debug("Embedding extraction produced \(timedEmbeddings.count) vectors in \(embeddingTime)s (async)")
 
-        return EmbeddingExtractionResult(
+        return PreparedDiarization(
+            audioSource: audioSource,
             segmentation: segmentation,
-            embeddings: timedEmbeddings,
+            timedEmbeddings: timedEmbeddings,
+            audioLoadingSeconds: audioLoadingSeconds,
             segmentationSeconds: segmentationTime,
             embeddingExtractionSeconds: embeddingTime,
-            modelCompilationSeconds: models.compilationDuration
+            prepareWallSeconds: Date().timeIntervalSince(prepareStart)
         )
     }
 
-    private func runClusterFromEmbeddings(
-        segmentation: SegmentationOutput,
-        embeddings timedEmbeddings: [TimedEmbedding],
-        numSpeakers: Int?
-    ) async throws -> ClusterFromEmbeddingsResult {
-        if models == nil {
-            try await prepareModels()
-        }
-
+    /// Clusters and reconstructs a prepared diarization without repeating model inference.
+    ///
+    /// The receiving instance supplies its models and configuration, and must already be
+    /// initialized. Reusing a prepared value is supported.
+    public func cluster(_ prepared: PreparedDiarization) throws -> DiarizationResult {
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
+
+        let clusterPhaseStart = Date()
+        let audioSource = prepared.audioSource
+        let segmentation = prepared.segmentation
+        let timedEmbeddings = prepared.timedEmbeddings
 
         let pldaTransform = PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi)
 
@@ -342,12 +308,10 @@ public final class OfflineDiarizerManager {
             initialClusters = Array(repeating: 0, count: trainingEmbeddings.count)
         }
 
-        let effectiveNumSpeakers = numSpeakers ?? config.clustering.numSpeakers
-
         let vbxOutput: VBxOutput
         if !trainingRho.isEmpty, !initialClusters.isEmpty {
             let hasConstraints =
-                effectiveNumSpeakers != nil
+                config.clustering.numSpeakers != nil
                 || config.clustering.minSpeakers != nil
                 || config.clustering.maxSpeakers != nil
 
@@ -355,7 +319,7 @@ public final class OfflineDiarizerManager {
                 hasConstraints
                 ? SpeakerCountConstraints.resolve(
                     numEmbeddings: trainingEmbeddings.count,
-                    numSpeakers: effectiveNumSpeakers,
+                    numSpeakers: config.clustering.numSpeakers,
                     minSpeakers: config.clustering.minSpeakers,
                     maxSpeakers: config.clustering.maxSpeakers
                 )
@@ -411,11 +375,34 @@ public final class OfflineDiarizerManager {
             logger.debug("Clustering completed in \(clusteringTime)s with no assignments")
         }
 
+        // Zero-vote runs carry no clustering evidence, so reconstruction re-embeds their
+        // exact audio span to pick a speaker. Extraction needs models + audio, which the
+        // reconstruction helper doesn't own — hand it a closure instead.
+        let spanEmbedder: ((Double, Double) -> [Float]?)?
+        if config.zeroVoteReembed.enabled, !centroids.isEmpty {
+            let extractor = OfflineEmbeddingExtractor(
+                fbankModel: models.fbankModel,
+                embeddingModel: models.embeddingModel,
+                pldaTransform: pldaTransform,
+                config: config
+            )
+            spanEmbedder = { startSeconds, endSeconds in
+                try? extractor.embedSpan(
+                    audioSource: audioSource,
+                    startSeconds: startSeconds,
+                    endSeconds: endSeconds
+                )
+            }
+        } else {
+            spanEmbedder = nil
+        }
+
         let reconstruction = OfflineReconstruction(config: config)
         let segments = reconstruction.buildSegments(
             segmentation: segmentation,
             hardClusters: chunkAssignments,
-            centroids: centroids
+            centroids: centroids,
+            spanEmbedder: spanEmbedder
         )
 
         let speakerDatabase = reconstruction.buildSpeakerDatabase(segments: segments)
@@ -428,11 +415,74 @@ public final class OfflineDiarizerManager {
             )
         }
 
-        return ClusterFromEmbeddingsResult(
+        let publicChunkEmbeddings: [ChunkEmbedding]? =
+            config.exposeChunkEmbeddings
+            ? Self.buildPublicChunkEmbeddings(
+                timedEmbeddings: timedEmbeddings,
+                assignments: assignments,
+                logger: logger
+            )
+            : nil
+
+        // Total pipeline wall time: the prepare phase plus this cluster phase. When called
+        // back-to-back via `process(...)` this equals the pre-split single-call measurement.
+        let totalProcessing = prepared.prepareWallSeconds + Date().timeIntervalSince(clusterPhaseStart)
+        let timings = PipelineTimings(
+            modelCompilationSeconds: models.compilationDuration,
+            audioLoadingSeconds: prepared.audioLoadingSeconds,
+            segmentationSeconds: prepared.segmentationSeconds,
+            embeddingExtractionSeconds: prepared.embeddingExtractionSeconds,
+            speakerClusteringSeconds: clusteringTime,
+            postProcessingSeconds: max(
+                0,
+                totalProcessing - prepared.segmentationSeconds - prepared.embeddingExtractionSeconds
+                    - clusteringTime
+            )
+        )
+
+        return DiarizationResult(
             segments: segments,
             speakerDatabase: speakerDatabase,
-            speakerClusteringSeconds: clusteringTime
+            chunkEmbeddings: publicChunkEmbeddings,
+            timings: timings
         )
+    }
+
+    /// Map the internal `[TimedEmbedding] + assignments` pair to the public
+    /// `[ChunkEmbedding]` representation. Speaker IDs follow the same
+    /// "S\(cluster + 1)" convention used by `OfflineReconstruction.buildSegments`,
+    /// so chunk embeddings can be aligned to `DiarizationResult.segments[*].speakerId`
+    /// by string equality.
+    ///
+    /// Returns `[]` if the input arrays disagree on length — this is treated as
+    /// a logged invariant violation so an unexpected mismatch surfaces in
+    /// production logs rather than silently breaking the public API contract.
+    ///
+    /// `internal` so unit tests in `OfflineModuleTests` can exercise the
+    /// mapping without needing a full pipeline run.
+    static func buildPublicChunkEmbeddings(
+        timedEmbeddings: [TimedEmbedding],
+        assignments: [Int],
+        logger: AppLogger
+    ) -> [ChunkEmbedding] {
+        guard timedEmbeddings.count == assignments.count else {
+            logger.warning(
+                "buildPublicChunkEmbeddings: timedEmbeddings.count (\(timedEmbeddings.count)) "
+                    + "!= assignments.count (\(assignments.count)); chunkEmbeddings will be empty"
+            )
+            return []
+        }
+        return zip(timedEmbeddings, assignments).map { te, cluster in
+            ChunkEmbedding(
+                speakerId: "S\(cluster + 1)",
+                chunkIndex: te.chunkIndex,
+                speakerIndex: te.speakerIndex,
+                startTimeSeconds: te.startTime,
+                endTimeSeconds: te.endTime,
+                embedding256: te.embedding256,
+                rho128: te.rho128
+            )
+        }
     }
 
     private func purgeDiarizerRepo(at baseDirectory: URL) throws {
