@@ -268,6 +268,17 @@ public final class OfflineDiarizerManager {
     /// The receiving instance supplies its models and configuration, and must already be
     /// initialized. Reusing a prepared value is supported.
     public func cluster(_ prepared: PreparedDiarization) throws -> DiarizationResult {
+        try cluster(prepared, numSpeakers: nil)
+    }
+
+    /// Clusters prepared diarization with an optional exact speaker-count override.
+    ///
+    /// A positive override takes precedence for this call only. The manager's
+    /// configuration is immutable and remains in effect for later calls.
+    public func cluster(
+        _ prepared: PreparedDiarization,
+        numSpeakers: Int?
+    ) throws -> DiarizationResult {
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
@@ -310,20 +321,11 @@ public final class OfflineDiarizerManager {
 
         let vbxOutput: VBxOutput
         if !trainingRho.isEmpty, !initialClusters.isEmpty {
-            let hasConstraints =
-                config.clustering.numSpeakers != nil
-                || config.clustering.minSpeakers != nil
-                || config.clustering.maxSpeakers != nil
-
-            let constraints: SpeakerCountConstraints? =
-                hasConstraints
-                ? SpeakerCountConstraints.resolve(
-                    numEmbeddings: trainingEmbeddings.count,
-                    numSpeakers: config.clustering.numSpeakers,
-                    minSpeakers: config.clustering.minSpeakers,
-                    maxSpeakers: config.clustering.maxSpeakers
-                )
-                : nil
+            let constraints = Self.resolveSpeakerCountConstraints(
+                numEmbeddings: trainingEmbeddings.count,
+                clustering: config.clustering,
+                numSpeakersOverride: numSpeakers
+            )
 
             vbxOutput = VBxClustering(config: config, pldaTransform: pldaTransform).refineWithConstraints(
                 rhoFeatures: trainingRho,
@@ -445,6 +447,30 @@ public final class OfflineDiarizerManager {
             speakerDatabase: speakerDatabase,
             chunkEmbeddings: publicChunkEmbeddings,
             timings: timings
+        )
+    }
+
+    static func resolveSpeakerCountConstraints(
+        numEmbeddings: Int,
+        clustering: OfflineDiarizerConfig.Clustering,
+        numSpeakersOverride: Int?
+    ) -> SpeakerCountConstraints? {
+        let positiveOverride = numSpeakersOverride.flatMap { $0 > 0 ? $0 : nil }
+        let effectiveNumSpeakers = positiveOverride ?? clustering.numSpeakers
+        let hasConstraints =
+            effectiveNumSpeakers != nil
+            || clustering.minSpeakers != nil
+            || clustering.maxSpeakers != nil
+
+        guard hasConstraints else {
+            return nil
+        }
+
+        return SpeakerCountConstraints.resolve(
+            numEmbeddings: numEmbeddings,
+            numSpeakers: effectiveNumSpeakers,
+            minSpeakers: clustering.minSpeakers,
+            maxSpeakers: clustering.maxSpeakers
         )
     }
 

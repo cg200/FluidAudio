@@ -10,7 +10,9 @@ public struct PreparedDiarization: Sendable {
 
     let segmentation: SegmentationOutput
 
-    let timedEmbeddings: [TimedEmbedding]
+    /// Embeddings extracted from each active speaker span. Exposed read-only so
+    /// callers can estimate a speaker count before clustering the prepared audio.
+    public let timedEmbeddings: [TimedEmbedding]
 
     let audioLoadingSeconds: TimeInterval
 

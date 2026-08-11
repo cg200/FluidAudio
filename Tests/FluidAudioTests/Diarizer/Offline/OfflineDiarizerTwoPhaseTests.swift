@@ -4,6 +4,28 @@ import XCTest
 
 @available(macOS 14.0, iOS 17.0, *)
 final class OfflineDiarizerTwoPhaseTests: XCTestCase {
+    func testPerCallSpeakerOverrideDoesNotReplaceConfiguredCount() {
+        var clustering = OfflineDiarizerConfig.default.clustering
+        clustering.numSpeakers = 4
+
+        let overridden = OfflineDiarizerManager.resolveSpeakerCountConstraints(
+            numEmbeddings: 12,
+            clustering: clustering,
+            numSpeakersOverride: 2
+        )
+        let configured = OfflineDiarizerManager.resolveSpeakerCountConstraints(
+            numEmbeddings: 12,
+            clustering: clustering,
+            numSpeakersOverride: nil
+        )
+
+        XCTAssertEqual(overridden?.minSpeakers, 2)
+        XCTAssertEqual(overridden?.maxSpeakers, 2)
+        XCTAssertEqual(configured?.minSpeakers, 4)
+        XCTAssertEqual(configured?.maxSpeakers, 4)
+        XCTAssertEqual(clustering.numSpeakers, 4)
+    }
+
     func testProcessMatchesPrepareThenCluster() async throws {
         try requireOfflineDiarizerModels()
 
