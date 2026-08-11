@@ -63,4 +63,71 @@ final class VBxConstraintTests: XCTestCase {
 
         XCTAssertEqual(VBxClustering.constraintObservedClusterCount(output), 1)
     }
+
+    func testConstraintFallbackRepairsCollapsedOutputDeterministically() {
+        let collapsed = VBxOutput(
+            gamma: [[1, 0], [1, 0], [1, 0], [1, 0]],
+            pi: [0.5, 0.5],
+            hardClusters: [[0, 0, 0, 0]],
+            centroids: [],
+            numClusters: 2,
+            elbos: [1.0]
+        )
+        let embeddings: [[Double]] = [
+            [1, 0], [0.9, 0.1], [0, 1], [0.1, 0.9],
+        ]
+        let constraints = SpeakerCountConstraints.resolve(
+            numEmbeddings: embeddings.count,
+            numSpeakers: 2,
+            minSpeakers: nil,
+            maxSpeakers: nil
+        )
+
+        let first = VBxClustering.enforceConstraints(
+            on: collapsed,
+            trainingEmbeddings: embeddings,
+            constraints: constraints
+        )
+        let second = VBxClustering.enforceConstraints(
+            on: collapsed,
+            trainingEmbeddings: embeddings,
+            constraints: constraints
+        )
+
+        XCTAssertTrue(first.wasAdjusted)
+        XCTAssertEqual(first.originalClusterCount, 1)
+        XCTAssertEqual(first.numClusters, 2)
+        XCTAssertEqual(first.centroids.count, 2)
+        XCTAssertEqual(Set(first.hardClusters.flatMap { $0 }), Set(0..<2))
+        XCTAssertEqual(first.hardClusters, second.hardClusters)
+        XCTAssertEqual(first.centroids, second.centroids)
+    }
+
+    func testConstraintFallbackKeepsExactLabelsForDegenerateEmbeddings() {
+        let collapsed = VBxOutput(
+            gamma: [],
+            pi: [],
+            hardClusters: [[0, 0, 0, 0, 0]],
+            centroids: [],
+            numClusters: 3,
+            elbos: []
+        )
+        let embeddings = [[Double]](repeating: [1, 0], count: 5)
+        let constraints = SpeakerCountConstraints.resolve(
+            numEmbeddings: embeddings.count,
+            numSpeakers: 3,
+            minSpeakers: nil,
+            maxSpeakers: nil
+        )
+
+        let adjusted = VBxClustering.enforceConstraints(
+            on: collapsed,
+            trainingEmbeddings: embeddings,
+            constraints: constraints
+        )
+
+        XCTAssertEqual(adjusted.numClusters, 3)
+        XCTAssertEqual(adjusted.centroids.count, 3)
+        XCTAssertEqual(Set(adjusted.hardClusters.flatMap { $0 }), Set(0..<3))
+    }
 }

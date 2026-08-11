@@ -8,9 +8,9 @@ public final class OfflineDiarizerManager {
     private let logger = AppLogger(category: "OfflineDiarizer")
     private let config: OfflineDiarizerConfig
 
-    // CoreML models are not Sendable but are used read-only after initialization.
-    // We manage the safety ourselves by only writing during initialization.
-    nonisolated(unsafe) private var models: OfflineDiarizerModels?
+    /// CoreML models are not Sendable but are used read-only after initialization.
+    /// We manage the safety ourselves by only writing during initialization.
+    private nonisolated(unsafe) var models: OfflineDiarizerModels?
 
     public init(config: OfflineDiarizerConfig = .default) {
         self.config = config
@@ -45,7 +45,8 @@ public final class OfflineDiarizerManager {
                 try purgeDiarizerRepo(at: targetDirectory)
             } catch {
                 logger.warning(
-                    "Failed to purge diarizer cache during forced reload: \(error.localizedDescription)")
+                    "Failed to purge diarizer cache during forced reload: \(error.localizedDescription)"
+                )
             }
         }
 
@@ -59,14 +60,16 @@ public final class OfflineDiarizerManager {
             logger.info("Offline diarizer models loaded from \(targetDirectory.path)")
         } catch {
             logger.error(
-                "Initial offline diarizer model load failed: \(error.localizedDescription)")
+                "Initial offline diarizer model load failed: \(error.localizedDescription)"
+            )
             logger.info("Attempting fallback download and compilation")
 
             do {
                 try purgeDiarizerRepo(at: targetDirectory)
             } catch {
                 logger.warning(
-                    "Failed to remove cached diarizer repo before fallback: \(error.localizedDescription)")
+                    "Failed to remove cached diarizer repo before fallback: \(error.localizedDescription)"
+                )
             }
 
             do {
@@ -79,10 +82,12 @@ public final class OfflineDiarizerManager {
 
                 let durationText = String(format: "%.2f", reloadedModels.compilationDuration)
                 logger.info(
-                    "Fallback download + compile completed in \(durationText)s at \(targetDirectory.path)")
+                    "Fallback download + compile completed in \(durationText)s at \(targetDirectory.path)"
+                )
             } catch {
                 logger.error(
-                    "Fallback offline diarizer model load failed: \(error.localizedDescription)")
+                    "Fallback offline diarizer model load failed: \(error.localizedDescription)"
+                )
                 throw error
             }
         }
@@ -167,10 +172,12 @@ public final class OfflineDiarizerManager {
         audioLoadingSeconds: TimeInterval = 0,
         progressCallback: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> PreparedDiarization {
+        try Task.checkCancellation()
         try config.validate()
         if models == nil {
             try await prepareModels()
         }
+        try Task.checkCancellation()
 
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
@@ -178,7 +185,8 @@ public final class OfflineDiarizerManager {
 
         let prepareStart = Date()
         let totalChunks = max(
-            1, (audioSource.sampleCount + config.samplesPerStep - 1) / config.samplesPerStep)
+            1, (audioSource.sampleCount + config.samplesPerStep - 1) / config.samplesPerStep
+        )
 
         let streamPair = AsyncThrowingStream<SegmentationChunk, Error>.makeStream()
         let chunkStream = streamPair.stream
@@ -232,19 +240,15 @@ public final class OfflineDiarizerManager {
             return (embeddings, Date().timeIntervalSince(start))
         }
 
-        let segmentationResult: (SegmentationOutput, TimeInterval)
-        let embeddingResult: ([TimedEmbedding], TimeInterval)
-        do {
-            async let awaitedSegmentation = segmentationTask.value
-            async let awaitedEmbeddings = embeddingTask.value
-            segmentationResult = try await awaitedSegmentation
-            embeddingResult = try await awaitedEmbeddings
-        } catch {
-            segmentationTask.cancel()
-            embeddingTask.cancel()
-            chunkContinuation.finish(throwing: error)
-            throw error
-        }
+        let (segmentationResult, embeddingResult) = try await OfflineDiarizerWorkerCoordinator.awaitResults(
+            segmentationTask: segmentationTask,
+            embeddingTask: embeddingTask,
+            terminateStream: { error in
+                chunkContinuation.finish(throwing: error)
+            }
+        )
+
+        try Task.checkCancellation()
 
         let (segmentation, segmentationTime) = segmentationResult
         logger.debug("Segmentation completed in \(segmentationTime)s (async)")
@@ -279,6 +283,9 @@ public final class OfflineDiarizerManager {
         _ prepared: PreparedDiarization,
         numSpeakers: Int?
     ) throws -> DiarizationResult {
+        try Task.checkCancellation()
+        try config.validate()
+
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
@@ -318,15 +325,15 @@ public final class OfflineDiarizerManager {
         } else {
             initialClusters = Array(repeating: 0, count: trainingEmbeddings.count)
         }
+        try Task.checkCancellation()
 
+        let constraints = Self.resolveSpeakerCountConstraints(
+            numEmbeddings: trainingEmbeddings.count,
+            clustering: config.clustering,
+            numSpeakersOverride: numSpeakers
+        )
         let vbxOutput: VBxOutput
         if !trainingRho.isEmpty, !initialClusters.isEmpty {
-            let constraints = Self.resolveSpeakerCountConstraints(
-                numEmbeddings: trainingEmbeddings.count,
-                clustering: config.clustering,
-                numSpeakersOverride: numSpeakers
-            )
-
             vbxOutput = VBxClustering(config: config, pldaTransform: pldaTransform).refineWithConstraints(
                 rhoFeatures: trainingRho,
                 trainingEmbeddings: trainingEmbeddings,
@@ -343,6 +350,7 @@ public final class OfflineDiarizerManager {
                 elbos: []
             )
         }
+        try Task.checkCancellation()
 
         let centroidComputation = computeCentroids(
             trainingEmbeddings: trainingEmbeddings,
@@ -357,6 +365,7 @@ public final class OfflineDiarizerManager {
             embeddingFeatures: embeddingFeatures,
             centroids: centroids
         )
+        try Task.checkCancellation()
 
         let chunkAssignments = buildChunkAssignments(
             segmentation: segmentation,
@@ -364,6 +373,7 @@ public final class OfflineDiarizerManager {
             assignments: assignments,
             clusterCount: centroids.count
         )
+        try Task.checkCancellation()
 
         let clusteringTime = Date().timeIntervalSince(clusteringStart)
         if !assignments.isEmpty {
@@ -380,7 +390,7 @@ public final class OfflineDiarizerManager {
         // Zero-vote runs carry no clustering evidence, so reconstruction re-embeds their
         // exact audio span to pick a speaker. Extraction needs models + audio, which the
         // reconstruction helper doesn't own — hand it a closure instead.
-        let spanEmbedder: ((Double, Double) -> [Float]?)?
+        let spanEmbedder: ((Double, Double) throws -> [Float]?)?
         if config.zeroVoteReembed.enabled, !centroids.isEmpty {
             let extractor = OfflineEmbeddingExtractor(
                 fbankModel: models.fbankModel,
@@ -389,7 +399,8 @@ public final class OfflineDiarizerManager {
                 config: config
             )
             spanEmbedder = { startSeconds, endSeconds in
-                try? extractor.embedSpan(
+                try Task.checkCancellation()
+                return try extractor.embedSpan(
                     audioSource: audioSource,
                     startSeconds: startSeconds,
                     endSeconds: endSeconds
@@ -400,14 +411,17 @@ public final class OfflineDiarizerManager {
         }
 
         let reconstruction = OfflineReconstruction(config: config)
-        let segments = reconstruction.buildSegments(
+        let segments = try reconstruction.buildSegments(
             segmentation: segmentation,
             hardClusters: chunkAssignments,
             centroids: centroids,
+            exactSpeakerCount: constraints?.numSpeakers,
             spanEmbedder: spanEmbedder
         )
+        try Task.checkCancellation()
 
         let speakerDatabase = reconstruction.buildSpeakerDatabase(segments: segments)
+        try Task.checkCancellation()
 
         if let exportPath = config.embeddingExportPath {
             try exportEmbeddings(
@@ -416,6 +430,7 @@ public final class OfflineDiarizerManager {
                 path: exportPath
             )
         }
+        try Task.checkCancellation()
 
         let publicChunkEmbeddings: [ChunkEmbedding]? =
             config.exposeChunkEmbeddings
@@ -425,6 +440,7 @@ public final class OfflineDiarizerManager {
                 logger: logger
             )
             : nil
+        try Task.checkCancellation()
 
         // Total pipeline wall time: the prepare phase plus this cluster phase. When called
         // back-to-back via `process(...)` this equals the pre-split single-call measurement.

@@ -234,11 +234,11 @@ final class ZeroVoteReembedderTests: XCTestCase {
         return (config, segmentation, [[0, -2]], [[1, 0, 0], [0, 1, 0]])
     }
 
-    func testReembeddedRunBecomesItsOwnSegmentOnFrameBoundaries() {
+    func testReembeddedRunBecomesItsOwnSegmentOnFrameBoundaries() throws {
         let scenario = makeZeroVoteScenario()
         var embeddedSpans: [(Double, Double)] = []
 
-        let segments = OfflineReconstruction(config: scenario.config).buildSegments(
+        let segments = try OfflineReconstruction(config: scenario.config).buildSegments(
             segmentation: scenario.segmentation,
             hardClusters: scenario.hardClusters,
             centroids: scenario.centroids,
@@ -258,12 +258,12 @@ final class ZeroVoteReembedderTests: XCTestCase {
         XCTAssertEqual(Double(shape[1].2), 2.0, accuracy: 1e-3)
     }
 
-    func testDisabledConfigNeverInvokesEmbedder() {
+    func testDisabledConfigNeverInvokesEmbedder() throws {
         var scenario = makeZeroVoteScenario()
         scenario.config.zeroVoteReembed.enabled = false
         var invocationCount = 0
 
-        _ = OfflineReconstruction(config: scenario.config).buildSegments(
+        _ = try OfflineReconstruction(config: scenario.config).buildSegments(
             segmentation: scenario.segmentation,
             hardClusters: scenario.hardClusters,
             centroids: scenario.centroids,
@@ -276,10 +276,10 @@ final class ZeroVoteReembedderTests: XCTestCase {
         XCTAssertEqual(invocationCount, 0)
     }
 
-    func testFailedEmbeddingFallsBackToTieBreakBehavior() {
+    func testNilEmbeddingFallsBackToTieBreakBehavior() throws {
         let scenario = makeZeroVoteScenario()
 
-        let withFailingEmbedder = OfflineReconstruction(config: scenario.config).buildSegments(
+        let withFailingEmbedder = try OfflineReconstruction(config: scenario.config).buildSegments(
             segmentation: scenario.segmentation,
             hardClusters: scenario.hardClusters,
             centroids: scenario.centroids,
@@ -288,7 +288,7 @@ final class ZeroVoteReembedderTests: XCTestCase {
 
         var disabledConfig = scenario.config
         disabledConfig.zeroVoteReembed.enabled = false
-        let withoutPass = OfflineReconstruction(config: disabledConfig).buildSegments(
+        let withoutPass = try OfflineReconstruction(config: disabledConfig).buildSegments(
             segmentation: scenario.segmentation,
             hardClusters: scenario.hardClusters,
             centroids: scenario.centroids
@@ -298,5 +298,58 @@ final class ZeroVoteReembedderTests: XCTestCase {
             withFailingEmbedder.map { "\($0.speakerId)|\($0.startTimeSeconds)|\($0.endTimeSeconds)" },
             withoutPass.map { "\($0.speakerId)|\($0.startTimeSeconds)|\($0.endTimeSeconds)" }
         )
+    }
+
+    func testEmbeddingErrorPropagates() {
+        enum TestError: Error { case embeddingFailed }
+        let scenario = makeZeroVoteScenario()
+
+        XCTAssertThrowsError(
+            try OfflineReconstruction(config: scenario.config).buildSegments(
+                segmentation: scenario.segmentation,
+                hardClusters: scenario.hardClusters,
+                centroids: scenario.centroids,
+                spanEmbedder: { _, _ in throw TestError.embeddingFailed }
+            )
+        ) { error in
+            guard case TestError.embeddingFailed = error else {
+                return XCTFail("Expected embedding failure, got \(error)")
+            }
+        }
+    }
+
+    func testExactSpeakerCountFailsWhenPostProcessingDropsACluster() {
+        let config = OfflineDiarizerConfig(
+            minSegmentDuration: 1.0,
+            segmentationMinDurationOn: 0.0,
+            segmentationMinDurationOff: 0.0
+        )
+        let weights = (0..<20).map { frame in
+            frame < 15 ? [Float(1), 0] : [0, Float(1)]
+        }
+        let segmentation = SegmentationOutput(
+            logProbs: [[[0]]],
+            speakerWeights: [weights],
+            numChunks: 1,
+            numFrames: 20,
+            numSpeakers: 2,
+            chunkOffsets: [0],
+            frameDuration: 0.1
+        )
+
+        XCTAssertThrowsError(
+            try OfflineReconstruction(config: config).buildSegments(
+                segmentation: segmentation,
+                hardClusters: [[0, 1]],
+                centroids: [[1, 0], [0, 1]],
+                exactSpeakerCount: 2
+            )
+        ) { error in
+            guard case OfflineDiarizationError.speakerCountConstraintUnmet(let expected, let actual) = error else {
+                return XCTFail("Expected speaker-count constraint error, got \(error)")
+            }
+            XCTAssertEqual(expected, 2)
+            XCTAssertEqual(actual, 1)
+        }
     }
 }

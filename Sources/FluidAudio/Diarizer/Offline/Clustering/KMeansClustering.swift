@@ -86,6 +86,14 @@ struct KMeansClustering {
             }
         }
 
+        repairEmptyClusters(
+            embeddings: normalized,
+            assignments: &assignments,
+            centroids: &centroids,
+            k: k,
+            dimension: dimension
+        )
+
         return (assignments, centroids)
     }
 
@@ -174,6 +182,67 @@ struct KMeansClustering {
         var result: Double = 0
         vDSP_svesqD(diff, 1, &result, vDSP_Length(a.count))
         return result
+    }
+
+    /// Exact speaker-count constraints require every label to be represented. Standard
+    /// K-Means can leave clusters empty (especially for identical embeddings), so move one
+    /// deterministic point from a non-singleton donor into each empty cluster and recompute
+    /// centroids. Farthest-point selection minimizes disruption; index order breaks ties.
+    private static func repairEmptyClusters(
+        embeddings: [[Double]],
+        assignments: inout [Int],
+        centroids: inout [[Double]],
+        k: Int,
+        dimension: Int
+    ) {
+        var counts = [Int](repeating: 0, count: k)
+        for assignment in assignments where counts.indices.contains(assignment) {
+            counts[assignment] += 1
+        }
+
+        for emptyCluster in counts.indices where counts[emptyCluster] == 0 {
+            var selectedIndex: Int?
+            var selectedDistance = -Double.infinity
+
+            for index in assignments.indices {
+                let donor = assignments[index]
+                guard counts.indices.contains(donor), counts[donor] > 1 else { continue }
+                let distance =
+                    centroids.indices.contains(donor)
+                    ? euclideanDistanceSquared(embeddings[index], centroids[donor]) : 0
+                if distance > selectedDistance {
+                    selectedDistance = distance
+                    selectedIndex = index
+                }
+            }
+
+            guard let selectedIndex else { continue }
+            let donor = assignments[selectedIndex]
+            assignments[selectedIndex] = emptyCluster
+            counts[donor] -= 1
+            counts[emptyCluster] += 1
+        }
+
+        var sums = [[Double]](repeating: [Double](repeating: 0, count: dimension), count: k)
+        for (index, cluster) in assignments.enumerated() where sums.indices.contains(cluster) {
+            for coordinate in 0..<dimension {
+                sums[cluster][coordinate] += embeddings[index][coordinate]
+            }
+        }
+        centroids = counts.indices.map { cluster in
+            guard counts[cluster] > 0 else { return sums[cluster] }
+            var inverseCount = 1.0 / Double(counts[cluster])
+            var centroid = [Double](repeating: 0, count: dimension)
+            vDSP_vsmulD(
+                sums[cluster],
+                1,
+                &inverseCount,
+                &centroid,
+                1,
+                vDSP_Length(dimension)
+            )
+            return centroid
+        }
     }
 
     private static func updateCentroids(

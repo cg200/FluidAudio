@@ -245,6 +245,7 @@ struct OfflineEmbeddingExtractor {
         startSeconds: Double,
         endSeconds: Double
     ) throws -> [Float] {
+        try Task.checkCancellation()
         let sampleRate = Double(config.sampleRate)
         let startSample = max(0, Int((startSeconds * sampleRate).rounded()))
         let endSample = min(audioSource.sampleCount, Int((endSeconds * sampleRate).rounded()))
@@ -268,6 +269,7 @@ struct OfflineEmbeddingExtractor {
                 count: spanLength
             )
         }
+        try Task.checkCancellation()
 
         let fbankInput = try buffer.withUnsafeBufferPointer { pointer -> MLMultiArray in
             guard let baseAddress = pointer.baseAddress else {
@@ -275,7 +277,9 @@ struct OfflineEmbeddingExtractor {
             }
             return try prepareFbankInput(chunkPointer: baseAddress, length: spanLength)
         }
+        try Task.checkCancellation()
         let fbankFeatures = try runFbankModel(audioArray: fbankInput)
+        try Task.checkCancellation()
 
         // All-active mask over exactly the frames covering the span; zero elsewhere so the
         // zero-padded tail of the window contributes nothing to the pooled embedding.
@@ -289,6 +293,7 @@ struct OfflineEmbeddingExtractor {
             weights[frame] = 1
         }
         let weightsArray = try prepareWeightsInput(weights: weights)
+        try Task.checkCancellation()
 
         return try runEmbeddingModel(
             fbankFeatures: fbankFeatures,

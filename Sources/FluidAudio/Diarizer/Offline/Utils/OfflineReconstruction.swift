@@ -18,15 +18,17 @@ struct OfflineReconstruction {
 
     /// - Parameters:
     ///   - spanEmbedder: Optional closure that extracts an embedding over an exact audio
-    ///     span `(startSeconds, endSeconds)`, returning `nil` on failure. Required by the
+    ///     span `(startSeconds, endSeconds)`, returning `nil` when no usable embedding exists.
+    ///     Extraction errors propagate to the caller. Required by the
     ///     zero-vote re-embed post-pass (`config.zeroVoteReembed.enabled`); when absent
     ///     the pass is skipped and zero-vote frames keep the tie-break behavior.
     func buildSegments(
         segmentation: SegmentationOutput,
         hardClusters: [[Int]],
         centroids: [[Double]],
-        spanEmbedder: ((_ startSeconds: Double, _ endSeconds: Double) -> [Float]?)? = nil
-    ) -> [TimedSpeakerSegment] {
+        exactSpeakerCount: Int? = nil,
+        spanEmbedder: ((_ startSeconds: Double, _ endSeconds: Double) throws -> [Float]?)? = nil
+    ) throws -> [TimedSpeakerSegment] {
         guard segmentation.numChunks > 0, segmentation.numFrames > 0 else { return [] }
 
         let frameDuration = segmentation.frameDuration
@@ -174,7 +176,7 @@ struct OfflineReconstruction {
         }
 
         if config.zeroVoteReembed.enabled, let spanEmbedder, !centroids.isEmpty {
-            applyZeroVoteReembed(
+            try applyZeroVoteReembed(
                 perFrameClusters: &perFrameClusters,
                 speakerCountPerFrame: speakerCountPerFrame,
                 activationSums: activationSums,
@@ -233,7 +235,17 @@ struct OfflineReconstruction {
         }
 
         let merged = mergeSegments(rawSegments, gapThreshold: gapThreshold)
-        return sanitize(segments: merged)
+        let sanitized = sanitize(segments: merged)
+        if let expected = exactSpeakerCount {
+            let actual = Set(sanitized.map(\.speakerId)).count
+            guard actual == expected else {
+                throw OfflineDiarizationError.speakerCountConstraintUnmet(
+                    expected: expected,
+                    actual: actual
+                )
+            }
+        }
+        return sanitized
     }
 
     /// Zero-vote re-embed post-pass over the aggregated frame timeline.
@@ -245,15 +257,16 @@ struct OfflineReconstruction {
     /// `config.zeroVoteReembed.minDurationSeconds`, re-embed the run's exact audio span
     /// and assign its frames to the closest speaker centroid regardless of margin.
     /// Segment boundaries then follow the run boundaries via the normal accumulator
-    /// machinery. A failed/NaN embedding keeps the tie-break behavior for that run.
+    /// machinery. A nil/NaN embedding keeps the tie-break behavior for that run, while
+    /// extraction errors propagate.
     private func applyZeroVoteReembed(
         perFrameClusters: inout [[Int]],
         speakerCountPerFrame: [Int],
         activationSums: [[Double]],
         frameDuration: Double,
         centroids: [[Double]],
-        spanEmbedder: (_ startSeconds: Double, _ endSeconds: Double) -> [Float]?
-    ) {
+        spanEmbedder: (_ startSeconds: Double, _ endSeconds: Double) throws -> [Float]?
+    ) throws {
         let runs = ZeroVoteReembedder.detectRuns(
             speakerCountPerFrame: speakerCountPerFrame,
             activationSums: activationSums,
@@ -269,7 +282,7 @@ struct OfflineReconstruction {
             let endString = String(format: "%.2f", endSeconds)
 
             guard
-                let embedding = spanEmbedder(startSeconds, endSeconds),
+                let embedding = try spanEmbedder(startSeconds, endSeconds),
                 let assignment = ZeroVoteReembedder.assignment(
                     embedding: embedding.map(Double.init),
                     centroids: centroids

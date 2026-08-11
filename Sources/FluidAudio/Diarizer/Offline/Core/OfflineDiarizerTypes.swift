@@ -7,6 +7,7 @@ public enum OfflineDiarizationError: Error, LocalizedError {
     case invalidBatchSize(String)
     case processingFailed(String)
     case noSpeechDetected
+    case speakerCountConstraintUnmet(expected: Int, actual: Int)
     case exportFailed(String)
 
     public var errorDescription: String? {
@@ -21,6 +22,8 @@ public enum OfflineDiarizationError: Error, LocalizedError {
             return "Processing failed: \(message)"
         case .noSpeechDetected:
             return "No speech detected in audio"
+        case .speakerCountConstraintUnmet(let expected, let actual):
+            return "Exact speaker count not met: expected \(expected), produced \(actual)"
         case .exportFailed(let message):
             return "Failed to export data: \(message)"
         }

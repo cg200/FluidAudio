@@ -690,16 +690,31 @@ struct VBxClustering {
     ) -> VBxOutput {
         let output = refine(rhoFeatures: rhoFeatures, initialClusters: initialClusters)
 
-        guard let constraints = constraints else {
+        guard let constraints else {
             return output
         }
 
+        return Self.enforceConstraints(
+            on: output,
+            trainingEmbeddings: trainingEmbeddings,
+            constraints: constraints
+        )
+    }
+
+    /// Applies exact/min/max constraints to an already-refined output. Kept as a
+    /// separate deterministic step so collapse handling can be tested without CoreML.
+    static func enforceConstraints(
+        on output: VBxOutput,
+        trainingEmbeddings: [[Double]],
+        constraints: SpeakerCountConstraints
+    ) -> VBxOutput {
         let detectedCount = Self.constraintObservedClusterCount(output)
         guard constraints.needsAdjustment(detectedCount: detectedCount) else {
             return output
         }
 
         let targetCount = constraints.targetCount(detectedCount: detectedCount)
+        let logger = AppLogger(category: "OfflineVBx")
         logger.info(
             "Speaker count \(detectedCount) outside bounds [\(constraints.minSpeakers), \(constraints.maxSpeakers)]; re-clustering to \(targetCount)"
         )

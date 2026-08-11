@@ -26,6 +26,28 @@ final class OfflineDiarizerTwoPhaseTests: XCTestCase {
         XCTAssertEqual(clustering.numSpeakers, 4)
     }
 
+    func testPerCallSpeakerOverrideDoesNotMutateSubsequentClustering() async throws {
+        try requireOfflineDiarizerModels()
+
+        var config = OfflineDiarizerConfig.default
+        config.clustering.numSpeakers = 1
+        let manager = OfflineDiarizerManager(config: config)
+        let audio = try DiarizationTestFixtures.fixtureAudio(sampleRate: config.sampleRate)
+        let prepared = try await manager.prepare(audio: audio)
+
+        XCTAssertThrowsError(try manager.cluster(prepared, numSpeakers: 2)) { error in
+            guard case OfflineDiarizationError.speakerCountConstraintUnmet(let expected, let actual) = error else {
+                return XCTFail("Expected speaker-count constraint error, got \(error)")
+            }
+            XCTAssertEqual(expected, 2)
+            XCTAssertEqual(actual, 1)
+        }
+        let configured = try manager.cluster(prepared)
+
+        XCTAssertEqual(Set(configured.segments.map(\.speakerId)).count, 1)
+        XCTAssertEqual(config.clustering.numSpeakers, 1)
+    }
+
     func testProcessMatchesPrepareThenCluster() async throws {
         try requireOfflineDiarizerModels()
 

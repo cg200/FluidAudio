@@ -85,6 +85,28 @@ final class KMeansClusteringTests: XCTestCase {
         XCTAssertEqual(clusters.count, 4)
     }
 
+    func testKMeansRepairsEmptyClustersForIdenticalEmbeddings() {
+        let embeddings = [[Double]](repeating: [1.0, 0.0], count: 5)
+
+        let first = KMeansClustering.clusterWithCentroids(
+            embeddings: embeddings,
+            numClusters: 3,
+            maxIterations: 100,
+            seed: 42
+        )
+        let second = KMeansClustering.clusterWithCentroids(
+            embeddings: embeddings,
+            numClusters: 3,
+            maxIterations: 100,
+            seed: 42
+        )
+
+        XCTAssertEqual(Set(first.clusters), Set(0..<3))
+        XCTAssertEqual(first.centroids.count, 3)
+        XCTAssertEqual(first.clusters, second.clusters)
+        XCTAssertEqual(first.centroids, second.centroids)
+    }
+
     // MARK: - Reproducibility Tests (Expert Panel: Crispin)
 
     func testKMeansIsDeterministicWithSameSeed() {
