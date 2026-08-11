@@ -47,4 +47,20 @@ final class VBxConstraintTests: XCTestCase {
         XCTAssertEqual(output.numClusters, 2)
         XCTAssertEqual(output.originalClusterCount, 8)
     }
+
+    /// Regression for Friend #950: VBx can retain two metadata clusters while
+    /// assigning every embedding to one speaker. Constraints must observe the
+    /// assignments that will actually feed reconstruction.
+    func testConstraintCountUsesDistinctFinalHardAssignments() {
+        let output = VBxOutput(
+            gamma: [[1, 0], [1, 0]],
+            pi: [0.5, 0.5],
+            hardClusters: [[0, 0]],
+            centroids: [],
+            numClusters: 2,
+            elbos: []
+        )
+
+        XCTAssertEqual(VBxClustering.constraintObservedClusterCount(output), 1)
+    }
 }

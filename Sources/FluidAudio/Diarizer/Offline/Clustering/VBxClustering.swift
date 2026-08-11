@@ -688,13 +688,13 @@ struct VBxClustering {
         initialClusters: [Int],
         constraints: SpeakerCountConstraints?
     ) -> VBxOutput {
-        var output = refine(rhoFeatures: rhoFeatures, initialClusters: initialClusters)
+        let output = refine(rhoFeatures: rhoFeatures, initialClusters: initialClusters)
 
         guard let constraints = constraints else {
             return output
         }
 
-        let detectedCount = output.numClusters
+        let detectedCount = Self.constraintObservedClusterCount(output)
         guard constraints.needsAdjustment(detectedCount: detectedCount) else {
             return output
         }
@@ -724,5 +724,11 @@ struct VBxClustering {
             wasAdjusted: true,
             originalClusterCount: detectedCount
         )
+    }
+
+    /// Counts the speaker labels VBx actually assigned, rather than the
+    /// pre-refinement cluster metadata carried by `VBxOutput.numClusters`.
+    static func constraintObservedClusterCount(_ output: VBxOutput) -> Int {
+        Set(output.hardClusters.flatMap { $0 }).count
     }
 }
